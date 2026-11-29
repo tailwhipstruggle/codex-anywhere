@@ -13,6 +13,7 @@ export type Session = {
   project?: SessionProject;
   updatedAt?: number | string | null;
   status?: string;
+  canAcceptDirectInput?: boolean;
   canStartNewSession?: boolean;
 };
 export type ModelOption = {
@@ -49,8 +50,9 @@ export type ConnectorStatus = {
   platform: string;
   codexOnline: boolean;
   activeTurn: boolean;
-  capabilities: { networkAccess: boolean; fullAccess: boolean; fileUpload?: boolean; sessionArchive?: boolean; sessionDelete?: boolean;
-    sessionArchivePendingApproval?: boolean; sessionRestore?: boolean; desktopNativeImages?: boolean; desktopNativeState?: boolean };
+  capabilities: { networkAccess: boolean; fullAccess: boolean; fileUpload?: boolean; sessionArchive?: boolean; sessionDelete?: boolean; sessionCompact?: boolean; videoPreview?: boolean;
+    sessionArchivePendingApproval?: boolean; sessionRestore?: boolean; desktopNativeImages?: boolean; desktopNativeState?: boolean;
+    desktopProjects?: boolean };
 };
 export type SessionPermissionConfig = {
   modeKnown?: boolean;
@@ -117,7 +119,7 @@ export type HistoryPage = {
   turnProgress?: TurnProgress;
   contextUsage?: ContextUsage;
 };
-export type TurnStartResult = { threadId: string; delivery?: 'desktop' | 'appServer' };
+export type TurnStartResult = { threadId: string; delivery?: 'desktop' | 'appServer'; cwd?: string };
 export type PendingAttachment = { file: File; kind: 'image' | 'file'; transferPreview?: File; previewUrl: string };
 export type DownloadedImage = { path: string; mimeType: string; size: number; data: string };
 export type VisualizationDocument = { name: string; size: number; content?: string };

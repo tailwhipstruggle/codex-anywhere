@@ -9,6 +9,9 @@ import { isRasterImageFilePath, localFileName, localFilePathFromHref, localFileP
 import { isSvgCodeClass, isSvgFilePath, LocalSvgImage, SvgPreview } from './svg-preview';
 import { isMermaidCodeClass, MermaidDiagram } from './mermaid-diagram';
 import type { TextPreviewDocument } from './app-types';
+import { localVideoMimeType } from '../../src/shared/local-video';
+import type { OpenVideoPreview } from './video-preview';
+import { LocalVideoPreview } from './local-video-preview';
 
 const markdownPlugins = [remarkGfm, remarkCjkFriendly, remarkLineBreaks];
 const markdownFilePlugins = [...markdownPlugins, remarkMarkdownFile];
@@ -25,6 +28,7 @@ export const MessageMarkdown = memo(function MessageMarkdown({
   onDownloadFile,
   onReadTextFile,
   onPreviewImage,
+  onOpenVideo,
 }: {
   text: string;
   attachmentPath?: string;
@@ -33,6 +37,7 @@ export const MessageMarkdown = memo(function MessageMarkdown({
   onDownloadFile: (path: string) => void;
   onReadTextFile?: (path: string) => Promise<TextPreviewDocument>;
   onPreviewImage?: (path: string) => void;
+  onOpenVideo?: (path: string) => Promise<OpenVideoPreview>;
 }) {
   const components = useMemo<Components>(() => ({
     table: ({ node: _node, children, ...props }) => (
@@ -54,6 +59,11 @@ export const MessageMarkdown = memo(function MessageMarkdown({
     },
     a: ({ node: _node, href, children, ...props }) => {
       const localPath = localFilePathFromHref(href) || localFilePathFromRelativeHref(href, basePath);
+      if (localPath && localVideoMimeType(localPath) && onOpenVideo) {
+        return <LocalVideoPreview key={localPath} path={localPath} openVideo={onOpenVideo} download={onDownloadFile}>
+          {children}
+        </LocalVideoPreview>;
+      }
       if (localPath && isRasterImageFilePath(localPath) && onPreviewImage) {
         return <span className="local-image-link">
           <a {...props} href={href} onClick={(event) => {
@@ -91,7 +101,7 @@ export const MessageMarkdown = memo(function MessageMarkdown({
         }}>{alt || localFileName(localPath)}</a>
       );
     },
-  }), [attachmentPath, basePath, onDownloadFile, onReadTextFile, onPreviewImage]);
+  }), [attachmentPath, basePath, onDownloadFile, onReadTextFile, onPreviewImage, onOpenVideo]);
   return (
     <ReactMarkdown
       remarkPlugins={filePreview ? markdownFilePlugins : markdownPlugins}

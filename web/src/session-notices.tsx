@@ -22,7 +22,7 @@ export function ApprovalNotice({ approval, online, refreshing, error, onOpen, on
       <span className="session-notice-icon"><SessionNoticeIcon kind={desktop ? 'computer' : 'shield'} /></span>
       <div className="session-notice-copy">
         <strong>{desktop ? t('需要在电脑上批准', 'Approval on your computer') : t('需要你的批准', 'Your approval is required')}</strong>
-        {desktop ? <p>{t('请在 Codex 电脑端处理此审批。', 'Review this request in Codex Desktop.')}</p>
+        {desktop ? <p>{t('请在 ChatGPT 远程控制或 Codex 电脑端处理此审批。', 'Review this request in ChatGPT Remote or Codex Desktop.')}</p>
           : <span className="session-notice-kind">{approval.kind}</span>}
       </div>
       {desktop && <button className="session-notice-icon-button" type="button" disabled={!online || refreshing}

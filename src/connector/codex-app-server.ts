@@ -138,6 +138,7 @@ export class CodexAppServer extends EventEmitter {
   private threadRelease: Promise<void>;
   private runtimeRelease: Promise<void> | null = null;
   private compactionProgress = new CompactionProgressReader();
+  private manualCompactions = new Set<string>();
   private inflightRpcs = new Set<Promise<unknown>>();
   private releaseRuntimeAfterTurn: boolean;
   sessionMetadata: Map<string, SessionMetadata>;
@@ -336,6 +337,78 @@ export class CodexAppServer extends EventEmitter {
     const name = normalizeSessionName(value);
     await this.rpcRaw('thread/name/set', { threadId: resolvedThreadId, name });
     return { threadId: resolvedThreadId, title: name };
+  }
+
+  async compactSavedSession(value: unknown) {
+    const threadId = typeof value === 'string' ? value.trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,256}$/.test(threadId)) throw new Error('thread_id_required');
+    if (this.manualCompactions.has(threadId) || this.getActiveTurn(threadId)) {
+      throw new Error('session_compact_busy');
+    }
+    this.manualCompactions.add(threadId);
+    // An isolated app-server releases its writer after compaction and cannot
+    // interfere with turns running in the connector's regular app-server.
+    const compactor = new CodexAppServer({ bin: this.bin, runtimeCwd: this.runtimeCwd, releaseRuntimeAfterTurn: true });
+    let resumed = false;
+    try {
+      await compactor.ensureStarted();
+      const { thread } = await compactor.rpcRaw('thread/read', { threadId, includeTurns: false });
+      if (thread?.id !== threadId || thread.ephemeral || thread.canAcceptDirectInput === false) {
+        throw new Error('session_compact_unavailable');
+      }
+      if (!['idle', 'notLoaded'].includes(thread.status?.type)) throw new Error('session_compact_busy');
+      // Let Codex acquire its exclusive writer. An idle chat can still be
+      // owned by Desktop, in which case resume must fail before compacting.
+      const target = await compactor.rpcRaw('thread/resume', { threadId, excludeTurns: true });
+      resumed = target.thread?.id === threadId;
+      if (!resumed || target.thread.status?.type !== 'idle') throw new Error('session_compact_busy');
+      await compactor.runManualCompaction(threadId);
+      return { threadId, compacted: true };
+    } catch (error) {
+      if (isActiveWriterError(error)) throw new Error('session_compact_desktop_owns_chat');
+      throw error;
+    } finally {
+      try {
+        if (resumed) await compactor.releaseThread(threadId);
+        await compactor.close();
+      } finally {
+        this.manualCompactions.delete(threadId);
+      }
+    }
+  }
+
+  private async runManualCompaction(threadId: string) {
+    const child = this.child!;
+    let turnId: string | undefined;
+    let compacted = false;
+    let onNotification: (method: string, params: JsonObject) => void;
+    let onExit: () => void;
+    let timeout: NodeJS.Timeout;
+    const completion = new Promise<void>((resolve, reject) => {
+      onExit = () => reject(new Error('session_compact_unconfirmed'));
+      timeout = setTimeout(onExit, 180_000);
+      child.once('close', onExit);
+      onNotification = (method, params) => {
+        if (params.threadId !== threadId) return;
+        if (method === 'turn/started' && !turnId) turnId = params.turn?.id;
+        if (!turnId) return;
+        if (method === 'item/completed' && params.turnId === turnId && params.item?.type === 'contextCompaction') {
+          compacted = true;
+        }
+        if (method !== 'turn/completed' || params.turn?.id !== turnId) return;
+        if (params.turn.status !== 'completed') return reject(new Error('session_compact_failed'));
+        if (!compacted) return reject(new Error('session_compact_unconfirmed'));
+        resolve();
+      };
+      this.on('app-server-notification', onNotification);
+    });
+    try {
+      await Promise.all([this.rpcRaw('thread/compact/start', { threadId }), completion]);
+    } finally {
+      clearTimeout(timeout!);
+      child.off('close', onExit!);
+      this.off('app-server-notification', onNotification!);
+    }
   }
 
   async deleteSession(threadId: unknown) {
@@ -909,7 +982,7 @@ export class CodexAppServer extends EventEmitter {
     return models;
   }
 
-  async startTurn({ text, threadId, cwd, clientId, requestId, permissionMode, edit }: StartTurnOptions) {
+  async startTurn({ text, threadId, cwd, clientId, requestId, permissionMode, edit }: StartTurnOptions, desktopProjectRoot?: string) {
     let resolvedThreadId = String(threadId || '').trim();
     // Desktop first turns share a temporary runtime which must fully release
     // its writer before another task can start. Headless tasks remain parallel.
@@ -954,7 +1027,7 @@ export class CodexAppServer extends EventEmitter {
           turnCwd = resolveAllowedWorkspace(this.allowedRoots, metadata.thread.cwd);
         }
       } else {
-        turnCwd = resolveAllowedWorkspace(this.allowedRoots, cwd);
+        turnCwd = resolveAllowedWorkspace(desktopProjectRoot ? [desktopProjectRoot] : this.allowedRoots, cwd);
       }
       turnContext.cwd = turnCwd;
       const appliedPermissionMode = requestedPermissionMode || (isNewThread ? 'ask' : null);
@@ -1292,7 +1365,11 @@ export class CodexAppServer extends EventEmitter {
       else pending.resolve(Object.hasOwn(message, 'result') ? message.result : message);
       return;
     }
-    if (typeof message.method === 'string') this.handleNotification(message.method, message.params || {});
+    if (typeof message.method === 'string') {
+      const params = message.params || {};
+      this.emit('app-server-notification', message.method, params);
+      this.handleNotification(message.method, params);
+    }
   }
 
   handleServerRequest(message: JsonObject) {
@@ -1422,7 +1499,7 @@ export class CodexAppServer extends EventEmitter {
       });
       previous.state = 'completed';
       if (this.getActiveTurn(previous.threadId) === previous) this.activeTurns.delete(previous.threadId);
-      void this.releaseThread(previous?.threadId).catch(() => {});
+      void this.releaseThread(previous.threadId).catch(() => {});
       return;
     }
     if (method === 'error' || method.includes('error')) {

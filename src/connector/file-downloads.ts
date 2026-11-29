@@ -6,6 +6,8 @@ import {
   basename, dirname, isAbsolute, join, resolve, win32,
 } from 'node:path';
 import { secretMatches } from '../shared/protocol.js';
+import { fileTypeFromBuffer } from 'file-type';
+import { localVideoMimeType } from '../shared/local-video.js';
 import { describeTextPreviewFile } from '../shared/text-preview.js';
 import { isPathWithinRoot } from './path-policy.js';
 import { decodePreviewText, fileSnapshot, readBoundedFile, sameFileSnapshot, type FileSnapshot } from './bounded-file.js';
@@ -35,6 +37,7 @@ type DownloadChunk = {
   data: string;
 };
 type DownloadSession = {
+  kind: 'download' | 'video';
   id: string;
   token: string;
   clientId: string;
@@ -80,33 +83,48 @@ export class DownloadManager {
     this.clientRates = new Map();
   }
 
-  async open(payload: DownloadPayload, clientId: unknown) {
+  async open(payload: DownloadPayload, clientId: unknown, kind: DownloadSession['kind'] = 'download') {
     const owner = requireClientId(clientId);
     if (payload?.confirmed !== true) throw new Error('download_confirmation_required');
     if (this.closed) throw new Error('download_manager_closed');
-    if (this.openingClients.has(owner)) throw new Error('download_in_progress');
-    this.openingClients.add(owner);
-    try { return await this.#open(payload, owner); }
-    finally { this.openingClients.delete(owner); }
+    const opening = `${kind}:${owner}`;
+    if (this.openingClients.has(opening)) throw new Error('download_in_progress');
+    this.openingClients.add(opening);
+    try { return await this.#open(payload, owner, kind); }
+    finally { this.openingClients.delete(opening); }
   }
 
-  async #open(payload: DownloadPayload, owner: string) {
+  async #open(payload: DownloadPayload, owner: string, kind: DownloadSession['kind']) {
     await this.#pruneExpired();
-    await this.#revokeClientSessions(owner, 'replaced');
+    if (kind === 'download') await this.#revokeClientSessions(owner, 'replaced');
+    else if ([...this.sessions.values()].filter(session => session.clientId === owner && session.kind === 'video').length >= 4) {
+      throw new Error('video_preview_limit');
+    }
 
     const requestedPath = resolveDownloadPath(payload?.path);
     const path = await canonicalDownloadPath(requestedPath);
-    if (!this.allowAnyFileDownload && !await pathAllowedByRoots(path, this.allowedRoots)) {
+    if (kind === 'download' && !this.allowAnyFileDownload && !await pathAllowedByRoots(path, this.allowedRoots)) {
       throw new Error('download_path_not_allowed');
     }
     const handle = await open(path, 'r').catch((error) => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('download_file_not_found');
       throw error;
     });
-    let stats;
+    let stats, mimeType: string | null = null;
     try {
       stats = await handle.stat();
       if (!stats.isFile()) throw new Error('download_not_a_file');
+      if (kind === 'video') {
+        mimeType = localVideoMimeType(fileName(path));
+        if (!mimeType || localVideoMimeType(fileName(requestedPath)) !== mimeType) throw new Error('video_preview_type_invalid');
+        const header = Buffer.alloc(Math.min(4100, stats.size));
+        const { bytesRead } = await handle.read(header, 0, header.length, 0);
+        const detected = await fileTypeFromBuffer(header.subarray(0, bytesRead)).catch(() => undefined);
+        if (detected?.mime !== mimeType && !(mimeType === 'video/mp4' && detected?.mime === 'video/x-m4v')) {
+          throw new Error('video_preview_type_invalid');
+        }
+        if (!sameFileSnapshot(fileSnapshot(stats), fileSnapshot(await handle.stat()))) throw new Error('download_file_changed');
+      }
       if (this.closed) throw new Error('download_manager_closed');
     } catch (error) {
       await handle.close().catch(() => {});
@@ -116,6 +134,7 @@ export class DownloadManager {
     const now = this.clock();
     const session = {
       id: randomUUID(),
+      kind,
       token: randomBytes(32).toString('base64url'),
       clientId: owner,
       path,
@@ -136,12 +155,13 @@ export class DownloadManager {
       downloadToken: session.token,
       name: session.name,
       size: session.snapshot.size,
+      ...(mimeType ? { mimeType } : {}),
     };
   }
 
   async read(payload: DownloadPayload, clientId: unknown) {
     await this.#pruneExpired();
-    const session = this.#authorize(payload, clientId);
+    const session = this.#authorize(payload, clientId, 'download');
     if (session.busy) throw new Error('download_in_progress');
     session.busy = true;
     try {
@@ -149,6 +169,22 @@ export class DownloadManager {
     } finally {
       session.busy = false;
     }
+  }
+
+  async readVideo(payload: DownloadPayload, clientId: unknown) {
+    await this.#pruneExpired();
+    const session = this.#authorize(payload, clientId, 'video');
+    const { offset, length } = payload;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= session.snapshot.size
+      || !Number.isSafeInteger(length) || length < 1 || length > DOWNLOAD_CHUNK_BYTES) throw new Error('video_range_invalid');
+    if (session.busy || !session.handle) throw new Error('download_in_progress');
+    session.busy = true;
+    try {
+      this.#consumeRateLimit(session);
+      const bytes = await this.#readChunk(session, offset, Math.min(length, session.snapshot.size - offset));
+      session.expiresAt = this.clock() + this.ttlMs;
+      return { offset, data: bytes.toString('base64') };
+    } finally { session.busy = false; }
   }
 
   async readMarkdown(payload: DownloadPayload) {
@@ -207,42 +243,47 @@ export class DownloadManager {
       throw new Error('download_offset_invalid');
     }
 
-    const current = fileSnapshot(await session.handle.stat());
-    if (!sameFileSnapshot(session.snapshot, current)) {
-      await this.#finish(session, 'file_changed');
-      throw new Error('download_file_changed');
-    }
-
     const length = Math.min(DOWNLOAD_CHUNK_BYTES, session.snapshot.size - offset);
     if (length === 0) {
+      await this.#checkSnapshot(session);
       const result = { offset, nextOffset: offset, done: true, data: '' };
       session.lastChunk = result;
       await this.#complete(session);
       return result;
     }
 
-    const buffer = Buffer.allocUnsafe(length);
-    const { bytesRead } = await session.handle.read(buffer, 0, length, offset);
-    if (!sameFileSnapshot(session.snapshot, fileSnapshot(await session.handle.stat()))) {
-      await this.#finish(session, 'file_changed');
-      throw new Error('download_file_changed');
-    }
-    if (bytesRead <= 0) {
-      await this.#finish(session, 'read_failed');
-      throw new Error('download_read_failed');
-    }
-    session.nextOffset = offset + bytesRead;
+    const buffer = await this.#readChunk(session, offset, length);
+    session.nextOffset = offset + buffer.length;
     session.expiresAt = this.clock() + this.ttlMs;
     const done = session.nextOffset >= session.snapshot.size;
     const result = {
       offset,
       nextOffset: session.nextOffset,
       done,
-      data: buffer.subarray(0, bytesRead).toString('base64'),
+      data: buffer.toString('base64'),
     };
     session.lastChunk = result;
     if (done) await this.#complete(session);
     return result;
+  }
+
+  async #checkSnapshot(session: DownloadSession) {
+    if (!session.handle || !sameFileSnapshot(session.snapshot, fileSnapshot(await session.handle.stat()))) {
+      await this.#finish(session, 'file_changed');
+      throw new Error('download_file_changed');
+    }
+  }
+
+  async #readChunk(session: DownloadSession, offset: number, length: number) {
+    await this.#checkSnapshot(session);
+    const buffer = Buffer.allocUnsafe(length);
+    const { bytesRead } = await session.handle!.read(buffer, 0, length, offset);
+    await this.#checkSnapshot(session);
+    if (bytesRead <= 0) {
+      await this.#finish(session, 'read_failed');
+      throw new Error('download_read_failed');
+    }
+    return buffer.subarray(0, bytesRead);
   }
 
   async close(payload: DownloadPayload, clientId: unknown) {
@@ -259,9 +300,9 @@ export class DownloadManager {
     this.clientRates.clear();
   }
 
-  #authorize(payload: DownloadPayload, clientId: unknown) {
+  #authorize(payload: DownloadPayload, clientId: unknown, kind?: DownloadSession['kind']) {
     const session = this.sessions.get(String(payload?.downloadId || ''));
-    if (!session) throw new Error('download_capability_invalid');
+    if (!session || (kind && session.kind !== kind)) throw new Error('download_capability_invalid');
     const owner = requireClientId(clientId);
     if (session.clientId !== owner || !secretMatches(payload?.downloadToken, session.token)) {
       throw new Error('download_capability_invalid');
@@ -290,7 +331,7 @@ export class DownloadManager {
   }
 
   async #revokeClientSessions(clientId: string, reason: string) {
-    const previous = [...this.sessions.values()].filter((session) => session.clientId === clientId);
+    const previous = [...this.sessions.values()].filter((session) => session.clientId === clientId && session.kind === 'download');
     if (previous.some((session) => session.busy)) throw new Error('download_in_progress');
     await Promise.all(previous.map((session) => this.#finish(session, reason)));
   }
@@ -313,7 +354,7 @@ export class DownloadManager {
   }
 
   async #audit(event: string, session: DownloadSession) {
-    if (!this.auditPath) return;
+    if (!this.auditPath || session.kind === 'video') return;
     const record = {
       at: new Date(this.clock()).toISOString(),
       event,

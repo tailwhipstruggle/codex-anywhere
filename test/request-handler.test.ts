@@ -69,6 +69,31 @@ function request(action, payload = {}) {
   return { action, payload, requestId: 'request-1', clientId: 'client-1' };
 }
 
+test('new sessions resolve a selected Desktop project from the live catalog', async () => {
+  const project = { id: 'saved-project', name: 'Desktop project', cwd: process.cwd() };
+  const readFrom: string[] = [];
+  const starts: { cwd: string; root: string | undefined }[] = [];
+  const handle = createRequestHandler({ ...createDependencies({ codex: {
+    listSessions: async () => [{ id: 'recent-thread' }],
+    startTurn: async (options, root?: string) => {
+      starts.push({ cwd: options.cwd, root });
+      return { threadId: 'new-thread' };
+    },
+  }, desktop: {
+    listProjects: async id => { readFrom.push(id); return [project]; },
+  } }), allowDesktopProjects: true });
+  assert.deepEqual((await handle(request('projects.list', { callerThreadId: 'spoofed' }))).data.projects, [project]);
+  const result = await handle(request('turn.start', { projectId: project.id, cwd: '/arbitrary', text: 'Run' }));
+  assert.equal(result.data.cwd, project.cwd);
+  assert.deepEqual(starts, [{ cwd: project.cwd, root: project.cwd }]);
+  assert.equal((await handle(request('turn.start', { projectId: 'removed', cwd: project.cwd, text: 'Run' }))).error, 'desktop_project_missing');
+  await handle(request('turn.start', { cwd: 'manual', desktopProjectRoot: project.cwd, text: 'Run' }));
+  assert.deepEqual(starts.at(-1), { cwd: 'manual', root: undefined });
+  assert.ok(readFrom.every(id => id === 'recent-thread'));
+  const disabled = createRequestHandler(createDependencies());
+  assert.equal((await disabled(request('turn.start', { projectId: project.id, text: 'Run' }))).error, 'desktop_projects_unavailable');
+});
+
 test('Desktop controls route native models, exact-turn stop and request-scoped approval without app-server mutations', async () => {
   const calls: any[] = [];
   const native = { read: async id => ({ threadId: id, approvals: [], waitingOnApproval: false }),

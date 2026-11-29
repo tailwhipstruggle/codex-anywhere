@@ -2,11 +2,12 @@ import { DesktopControls } from './desktop-controls.js';
 import { DesktopUserInput } from './desktop-user-input.js';
 import { DesktopMessageModels, accepts } from './desktop-message-models.js';
 import { readdir } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { NativePipeClient, NativeRequestError, encodeNativeFrame } from './desktop-native-pipe.js';
 import { classifyDesktopError } from './desktop-user-input.js';
 import { normalizeSessionName } from '../shared/session-name.js';
-import type { SessionProject } from '../shared/session-status.js';
+import type { SavedLocalProject, SessionProject } from '../shared/session-status.js';
 
 // Desktop split app tools from browser control in newer builds. Prefer the
 // dedicated host, but retain capability-checked discovery for older versions.
@@ -190,6 +191,26 @@ export class CodexDesktopClient {
     return { threadId: targetThreadId, archived: false };
   }
 
+  private async fetchProjects(callerThreadId: string, timeoutMs: number) {
+    const result = await this.callTool({
+      tool: 'list_projects', arguments: {}, callerThreadId, callId: `bridge-projects-${randomUUID()}`,
+    }, { timeoutMs });
+    if (result?.success !== true) throw new Error('desktop_projects_unavailable');
+    const { projects } = parseToolPayload(result);
+    if (!Array.isArray(projects)) throw new Error('desktop_projects_unavailable');
+    return projects;
+  }
+
+  async listProjects(callerThreadId: string): Promise<SavedLocalProject[]> {
+    const projects = await this.fetchProjects(requireThreadId(callerThreadId), this.timeoutMs);
+    return projects.filter(project => project?.projectKind === 'local' && project.hostId === 'local'
+      && typeof project.projectId === 'string' && project.projectId.trim()
+      && typeof project.label === 'string' && project.label.trim()
+      && typeof project.path === 'string' && isAbsolute(project.path)).map(project => ({
+      id: project.projectId, name: project.label.trim(), cwd: project.path,
+    }));
+  }
+
   async listThreads({ callerThreadId, limit = 50 }: { callerThreadId?: unknown; limit?: number } = {}) {
     const caller = String(callerThreadId || '').trim();
     if (!caller) return [];
@@ -201,9 +222,7 @@ export class CodexDesktopClient {
         limit: Math.min(50, Math.max(1, Number(limit) || 50)) },
       callerThreadId: caller,
       callId: `bridge-list-${randomUUID()}`,
-    }, { timeoutMs: DEFAULT_TIMEOUT_MS }), this.callTool({
-      tool: 'list_projects', arguments: {}, callerThreadId: caller, callId: `bridge-projects-${randomUUID()}`,
-    }, { timeoutMs: STATUS_ENRICHMENT_TIMEOUT_MS })]);
+    }, { timeoutMs: DEFAULT_TIMEOUT_MS }), this.fetchProjects(caller, STATUS_ENRICHMENT_TIMEOUT_MS)]);
     if (threadResult.status === 'rejected') throw threadResult.reason;
     const result = threadResult.value;
     if (result?.success !== true) throw new Error('desktop_thread_list_failed');
@@ -212,12 +231,8 @@ export class CodexDesktopClient {
       ...(Array.isArray(payload?.pinnedThreads) ? payload.pinnedThreads : []),
       ...(Array.isArray(payload?.threads) ? payload.threads : []),
     ];
-    let projects: JsonObject[] = [];
-    if (projectResult.status === 'fulfilled' && projectResult.value?.success === true) {
-      try { projects = parseToolPayload(projectResult.value).projects || []; }
-      catch { /* Missing project metadata does not block the session list or statuses. */ }
-    }
-    const projectNames = new Map((Array.isArray(projects) ? projects : [])
+    const projects = projectResult.status === 'fulfilled' ? projectResult.value : [];
+    const projectNames = new Map(projects
       .filter(project => project?.projectKind === 'local' && project.hostId === 'local'
         && typeof project.projectId === 'string' && typeof project.label === 'string' && project.label.trim())
       .map(project => [project.projectId, project.label.trim()]));

@@ -30,6 +30,17 @@ export function friendlyError(error: unknown) {
   const deletionError = deletionErrors[error instanceof Error ? error.message : String(error)];
   if (deletionError) return deletionError;
   const message = error instanceof Error ? error.message : String(error || t('请求失败', 'Request failed'));
+  if (message === 'session_compact_busy') return t('请等会话空闲后再压缩上下文。', 'Wait until the chat is idle before compacting.');
+  if (message === 'session_compact_desktop_owns_chat') return t('桌面端仍在占用此会话，请在桌面端使用 /compact。', 'Codex Desktop is still holding this chat. Use /compact there, or try again after Desktop releases it.');
+  if (message === 'session_compact_failed') return t('Codex 无法压缩此会话。', 'Codex could not compact this chat.');
+  if (message === 'session_compact_unavailable') return t('此会话不支持远程压缩。', 'Manual compaction is unavailable for this chat.');
+  if (message === 'session_compact_unconfirmed') return t('未能确认压缩结果，请检查会话记录。', 'Codex did not confirm compaction. Check the chat history before retrying.');
+  if (message === 'desktop_projects_unavailable') return t('暂时无法读取 Codex 桌面端项目。', 'Saved Codex Desktop projects are temporarily unavailable.');
+  if (message === 'desktop_project_missing') return t('所选项目或目录已不存在，请重新选择。', 'The selected project or its directory is no longer available.');
+  if (message === 'shared_approval_expired') return t('此审批已不再等待，请刷新。', 'This approval is no longer pending. Refresh the chat.');
+  if (message === 'shared_approval_unsupported') return t('请在 Codex 桌面端完成此审批。', 'Review this request in Codex Desktop.');
+  if (message === 'shared_approval_unconfirmed') return t('未能确认审批结果，请刷新查看状态。', 'Codex did not confirm the decision. Refresh to check the request.');
+  if (message.startsWith('shared_app_server_')) return t('共享 Codex 服务暂时无法处理此操作。', 'The shared Codex App Server could not handle this action.');
   if (message === 'session_archive_not_idle') return t('会话仍在运行、等待处理或状态未知，请确认空闲后再归档。', 'The task is running, waiting, or its status is unknown. Archive it when idle.');
   if (message === 'session_archive_unsupported') return t('当前节点不支持归档，请更新 PC 连接器。', 'Archiving is unavailable. Update the PC connector.');
   if (message === 'session_archive_environment_changed') return t('执行环境已切换，请关闭此窗口并重新选择会话。', 'The environment changed. Close this dialog and select the session again.');

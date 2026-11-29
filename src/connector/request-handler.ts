@@ -1,11 +1,13 @@
 import { editIdentifier, editText } from './message-edit.js';
+import { stat } from 'node:fs/promises';
 import { publicError } from '../shared/protocol.js';
 import { measureOperation, operationMetrics } from './operation-metrics.js';
 import type { DesktopControls } from './desktop-controls.js';
+import type { SharedAppServerControls } from './shared-app-server-controls.js';
 import type { DesktopMessageModels } from './desktop-message-models.js';
 import type { FileUploadManager } from './file-uploads.js';
 import type { BrowserSessionBroker } from '../browser-control/session-broker.js';
-import { SESSION_STATUS_MAX_AGE_MS, type SessionStatusSnapshot } from '../shared/session-status.js';
+import { SESSION_STATUS_MAX_AGE_MS, type SavedLocalProject, type SessionStatusSnapshot } from '../shared/session-status.js';
 import {
   mergeDesktopSessionStatuses,
   type DesktopThreadStatus,
@@ -26,6 +28,7 @@ type CodexGateway = {
   listSessions(options: Payload): Promise<any[]>;
   readSession(threadId: string): Promise<any>;
   renameSession(threadId: string, name: unknown): Promise<any>;
+  compactSavedSession?(threadId: unknown): Promise<{ threadId: string; compacted: boolean }>;
   deleteSession(threadId: unknown): Promise<any>;
   prepareMessageEdit?(threadId: unknown, turnId: unknown): Promise<any>;
   listSessionTurns(threadId: string, options: Payload): Promise<any>;
@@ -38,7 +41,7 @@ type CodexGateway = {
   updateModelConfig(threadId: string, value: Payload): Promise<any>;
   readPermissionMode(threadId: string, options?: { fresh?: boolean }): Promise<any>;
   updatePermissionMode(threadId: string, mode: unknown): Promise<any>;
-  startTurn(options: Payload): Promise<Record<string, any>>;
+  startTurn(options: Payload, desktopProjectRoot?: string): Promise<Record<string, any>>;
   steerTurn(options: Payload): Promise<Record<string, any>>;
   stopTurn(threadId?: unknown, expectedTurnId?: unknown): Promise<any>;
   listApprovals(threadId: unknown, clientId?: string): any;
@@ -56,6 +59,7 @@ type DesktopGateway = {
   getCapabilities?(): Promise<{ available: boolean; tools: string[]; inputAvailable?: boolean;
     controlsAvailable?: boolean; imagesAvailable?: boolean; inputTransport?: string }>;
   listThreads(options: Payload): Promise<DesktopThreadStatus[]>;
+  listProjects?(callerThreadId: string): Promise<SavedLocalProject[]>;
   readThreadState(options: Payload): Promise<any>;
   sendMessage(options: Payload): Promise<any>;
   renameThread(options: Payload): Promise<any>;
@@ -68,12 +72,14 @@ type Dependencies = {
   browser?: BrowserSessionBroker;
   codex: CodexGateway;
   desktop?: DesktopGateway | null;
+  sharedControls?: Pick<SharedAppServerControls, 'read' | 'respond' | 'compact'>;
   attachments: { save(payload: Payload): Promise<any>; read(payload: Payload): Promise<any>; nativeInput?(payload: Payload): Promise<string> };
   fileUploads?: Pick<FileUploadManager, 'begin' | 'chunk' | 'complete' | 'cancel'>;
   visualizations: { read(payload: Payload): Promise<any> };
   downloads: {
-    open(payload: Payload, clientId?: string): Promise<any>;
+    open(payload: Payload, clientId?: string, kind?: 'download' | 'video'): Promise<any>;
     read(payload: Payload, clientId?: string): Promise<any>;
+    readVideo?(payload: Payload, clientId?: string): Promise<any>;
     readMarkdown(payload: Payload): Promise<any>;
     readText(payload: Payload): Promise<any>;
     close(payload: Payload, clientId?: string): Promise<any>;
@@ -83,6 +89,7 @@ type Dependencies = {
   mode?: 'desktop' | 'headless';
   networkAccess?: boolean;
   allowFullAccess?: boolean;
+  allowDesktopProjects?: boolean;
 };
 type DispatchContext = Dependencies & Required<Pick<BridgeRequest, 'action'>> & {
   payload: Payload;
@@ -109,9 +116,9 @@ async function headerModelCatalog(codex: CodexGateway) {
 }
 
 export function createRequestHandler({
-  codex, desktop, attachments, fileUploads, visualizations, downloads, deviceId, browser,
+  codex, desktop, sharedControls, attachments, fileUploads, visualizations, downloads, deviceId, browser,
   deviceLabel = deviceId, mode = desktop ? 'desktop' : 'headless',
-  networkAccess = false, allowFullAccess = false, onSessionStatuses,
+  networkAccess = false, allowFullAccess = false, allowDesktopProjects = false, onSessionStatuses,
 }: Dependencies) {
   let desktopStatusCache: (SessionStatusSnapshot & { updatedAt: number }) | null = null;
   let desktopStatusRefresh: Promise<void> | null = null;
@@ -144,8 +151,8 @@ export function createRequestHandler({
     try {
       const run = () => dispatchAction({
         action, payload, requestId, clientId, clientDeviceId,
-        codex, desktop, attachments, fileUploads, visualizations, downloads, deviceId, deviceLabel, mode, browser,
-        networkAccess, allowFullAccess, getDesktopStatuses, refreshDesktopThreads,
+        codex, desktop, sharedControls, attachments, fileUploads, visualizations, downloads, deviceId, deviceLabel, mode, browser,
+        networkAccess, allowFullAccess, allowDesktopProjects, getDesktopStatuses, refreshDesktopThreads,
       });
       const data = await (MEASURED_ACTIONS.has(action) ? measureOperation(action, run) : run());
       return { type: 'response', clientId, requestId, ok: true, data };
@@ -157,8 +164,8 @@ export function createRequestHandler({
 
 async function dispatchAction({
   action, payload, requestId, clientId, clientDeviceId,
-  codex, desktop, attachments, fileUploads, visualizations, downloads, deviceId, deviceLabel, mode, browser,
-  networkAccess, allowFullAccess, getDesktopStatuses, refreshDesktopThreads,
+  codex, desktop, sharedControls, attachments, fileUploads, visualizations, downloads, deviceId, deviceLabel, mode, browser,
+  networkAccess, allowFullAccess, allowDesktopProjects, getDesktopStatuses, refreshDesktopThreads,
 }: DispatchContext) {
   if (action === 'connector.diagnostics') return { operations: operationMetrics() };
   if (action.startsWith('browser.')) {
@@ -193,6 +200,9 @@ async function dispatchAction({
         ...(desktopState?.inputTransport ? { desktopInputTransport: desktopState.inputTransport } : {}) } : {}),
       activeTurn: codex.activeTurns.size > 0,
       capabilities: { sessionDelete: mode === 'headless', networkAccess, fullAccess: allowFullAccess,
+        ...(mode === 'desktop' && allowDesktopProjects && desktop?.listProjects ? { desktopProjects: true } : {}),
+        ...(mode === 'desktop' && codex.compactSavedSession ? { sessionCompact: true } : {}),
+        ...(downloads.readVideo ? { videoPreview: true } : {}),
         ...(mode === 'desktop' && desktopState?.inputAvailable ? {
           desktopNativeState: Boolean(desktop?.controls) && (desktopState.controlsAvailable ?? true),
           desktopNativeImages: (desktopState.imagesAvailable ?? true) && Boolean(attachments.nativeInput),
@@ -201,6 +211,10 @@ async function dispatchAction({
         ...(mode === 'desktop' && desktop?.restoreThread && supports('set_thread_archived') ? { sessionRestore: true } : {}),
         ...(fileUploads ? { fileUpload: true } : {}), ...(browser ? { browserControl: true, browserGrantReplacement: true } : {}) },
     };
+  }
+  if (action === 'projects.list') {
+    if (mode !== 'desktop' || !allowDesktopProjects) throw new Error('desktop_projects_unavailable');
+    return { projects: await desktopProjects(codex, desktop, payload.callerThreadId) };
   }
   if (action === 'sessions.list') {
     const listed = await codex.listSessions({ cwd: payload.cwd });
@@ -220,6 +234,13 @@ async function dispatchAction({
     };
   }
   if (action === 'session.read') return codex.readSession(String(payload.threadId || ''));
+  if (action === 'session.compact') {
+    if (mode !== 'desktop' || !codex.compactSavedSession) throw new Error('session_compact_unavailable');
+    const threadId = String(payload.threadId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,256}$/.test(threadId)) throw new Error('thread_id_required');
+    const result = await sharedControls?.compact(threadId);
+    return result ?? codex.compactSavedSession(threadId);
+  }
   if (action === 'session.archive') {
     if (mode !== 'desktop' || !desktop?.archiveThread) throw new Error('session_archive_unsupported');
     if (payload.confirm !== true) throw new Error('session_archive_confirmation_required');
@@ -379,6 +400,8 @@ async function dispatchAction({
   if (action === 'attachment.read') return attachments.read(payload);
   if (action === 'visualization.read') return visualizations.read(payload);
   const downloadOwner = clientDeviceId || clientId;
+  if (action === 'file.video.open' && downloads.readVideo) return downloads.open(payload, downloadOwner, 'video');
+  if (action === 'file.video.chunk' && downloads.readVideo) return downloads.readVideo(payload, downloadOwner);
   if (action === 'file.download.open') return downloads.open(payload, downloadOwner);
   if (action === 'file.download.chunk') return downloads.read(payload, downloadOwner);
   if (action === 'file.download.close') return downloads.close(payload, downloadOwner);
@@ -412,7 +435,7 @@ async function dispatchAction({
   }
   if (action === 'turn.start') {
     const { edit: _edit, ...input } = payload;
-    return startTurn({ codex, desktop, mode, payload: input, clientId, requestId, browser, attachments });
+    return startTurn({ codex, desktop, mode, payload: input, clientId, requestId, browser, attachments, allowDesktopProjects });
   }
   if (action === 'turn.steer') {
     return {
@@ -437,22 +460,24 @@ async function dispatchAction({
     if (pending.approvals?.length || pending.activeTurn) return pending;
     const threadId = String(payload.threadId || '').trim();
     if (!threadId) return pending;
-    if (mode !== 'desktop' || !desktop) return pending;
+    if (mode !== 'desktop') return pending;
     try {
-      if (desktop.controls) {
-        const state = await desktop.controls.read(threadId);
+      const sharedState = await sharedControls?.read(threadId).catch(() => null);
+      const state = sharedState ?? await desktop?.controls?.read(threadId);
+      if (state) {
         return { ...pending, approvals: state.approvals, desktopState: state,
           ...(state.waitingOnApproval && !state.approvals.length ? { externalApproval: {
             approvalId: '', threadId, kind: 'desktop', source: 'desktop', actionable: false,
           } } : {}) };
       }
-      const state = await desktop.readThreadState({
+      if (!desktop) return pending;
+      const desktopState = await desktop.readThreadState({
         threadId,
       });
-      if (state.waitingOnApproval) {
+      if (desktopState.waitingOnApproval) {
         return {
           ...pending,
-          desktopState: state,
+          desktopState,
           externalApproval: {
             approvalId: '',
             threadId,
@@ -462,14 +487,20 @@ async function dispatchAction({
           },
         };
       }
-      return { ...pending, desktopState: state };
+      return { ...pending, desktopState };
     } catch {
       // Unknown is not approval resolution. Keep the last state and retry.
       return { ...pending, desktopStatusUnavailable: true };
     }
   }
   if (action === 'approval.respond') {
-    if (String(payload.approvalId || '').startsWith('desktop:')) {
+    const approvalId = String(payload.approvalId || '');
+    if (approvalId.startsWith('shared:')) {
+      if (mode !== 'desktop' || !sharedControls) throw new Error('shared_approval_unsupported');
+      if (typeof payload.approved !== 'boolean') throw new Error('approval_decision_required');
+      return sharedControls.respond(String(payload.threadId || ''), approvalId, payload.approved);
+    }
+    if (approvalId.startsWith('desktop:')) {
       if (mode !== 'desktop' || !desktop?.controls) throw new Error('desktop_input_unsupported');
       if (typeof payload.approved !== 'boolean') throw new Error('approval_decision_required');
       return desktop.controls.respond(String(payload.threadId || ''), payload.approvalId, payload.approved);
@@ -479,9 +510,17 @@ async function dispatchAction({
   throw new Error('unsupported_action');
 }
 
+async function desktopProjects(codex: CodexGateway, desktop: DesktopGateway | null | undefined, callerThreadId: unknown) {
+  if (!desktop?.listProjects) throw new Error('desktop_projects_unavailable');
+  const sessions = await codex.listSessions({});
+  const caller = sessions.find(session => session.id === callerThreadId) || sessions[0];
+  if (!caller?.id) throw new Error('desktop_projects_unavailable');
+  return desktop.listProjects(caller.id);
+}
+
 async function startTurn({
-  codex, desktop, mode, payload, clientId, requestId, browser, attachments,
-}: Pick<DispatchContext, 'codex' | 'desktop' | 'mode' | 'payload' | 'clientId' | 'requestId' | 'browser' | 'attachments'>) {
+  codex, desktop, mode, payload, clientId, requestId, browser, attachments, allowDesktopProjects,
+}: Pick<DispatchContext, 'codex' | 'desktop' | 'mode' | 'payload' | 'clientId' | 'requestId' | 'browser' | 'attachments' | 'allowDesktopProjects'>) {
   const threadId = String(payload.threadId || '').trim();
   // After reconnecting the browser may have missed turn.started. This also
   // applies to the temporary runtime that runs first turns in Desktop mode.
@@ -494,6 +533,15 @@ async function startTurn({
       (text) => codex.steerTurn({ threadId, text, expectedTurnId, clientId, requestId })), delivery: 'appServer' };
   }
   if (!threadId || mode === 'headless') {
+    if (!threadId && payload.projectId != null) {
+      if (mode !== 'desktop' || !allowDesktopProjects) throw new Error('desktop_projects_unavailable');
+      const project = (await desktopProjects(codex, desktop, payload.projectCallerThreadId))
+        .find(entry => entry.id === payload.projectId);
+      if (!project || !(await stat(project.cwd).catch(() => null))?.isDirectory()) throw new Error('desktop_project_missing');
+      const started = await sendWithBrowserContext(browser, threadId, payload.text,
+        text => codex.startTurn({ ...payload, text, cwd: project.cwd, clientId, requestId }, project.cwd));
+      return { ...started, cwd: project.cwd, delivery: 'appServer' };
+    }
     return { ...await sendWithBrowserContext(browser, threadId, payload.text,
       (text) => codex.startTurn({ ...payload, text, clientId, requestId })), delivery: 'appServer' };
   }

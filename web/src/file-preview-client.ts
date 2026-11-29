@@ -3,6 +3,7 @@ import type { BridgeRequest } from './bridge-request-manager';
 import type { TextPreviewDocument, TurnDiffDocument, VisualizationDocument } from './app-types';
 import type { DownloadedImage } from './app-types';
 import { isValidImagePayload } from './image-utils';
+import { openVideoPreview } from './video-preview';
 
 export function validPreviewText(content: unknown, size: unknown, maximumBytes: number) {
   return typeof content === 'string' && !content.includes('\0')
@@ -37,6 +38,7 @@ export async function readLinkedImagePreview(request: BridgeRequest, path: strin
 
 export function useFilePreviews(request: BridgeRequest, threadId: string | null) {
   const readPreviewImage = useCallback((path: string) => readLinkedImagePreview(request, path), [request]);
+  const openVideo = useCallback((path: string) => openVideoPreview(request, path), [request]);
   const readVisualization = useCallback(async (path: string) => {
     const result = await request<VisualizationDocument>('visualization.read', { path });
     if (!result?.content || !validPreviewText(result.content, result.size, 2 * 1024 * 1024)) {
@@ -61,5 +63,5 @@ export function useFilePreviews(request: BridgeRequest, threadId: string | null)
       || typeof result.truncated !== 'boolean') throw new Error('turn_diff_content_invalid');
     return result;
   }, [request, threadId]);
-  return { readVisualization, readTextFile, readTurnDiff, readPreviewImage };
+  return { readVisualization, readTextFile, readTurnDiff, readPreviewImage, openVideo };
 }

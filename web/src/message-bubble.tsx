@@ -24,6 +24,7 @@ import { t } from './i18n';
 import type { TimelineItem } from './history-utils';
 import type { TextPreviewDocument, TurnDiffDocument } from './app-types';
 import type { ContextCompaction } from '../../src/shared/context-compaction';
+import type { OpenVideoPreview } from './video-preview';
 
 type MessageCopyState = 'idle' | 'copied' | 'failed';
 
@@ -39,6 +40,7 @@ export type MessageBubbleProps = {
   onReadTurnDiff?: (turnId: string) => Promise<TurnDiffDocument>;
   onReadVisualization: (path: string) => Promise<string>;
   onReadPreviewImage?: (path: string) => Promise<string>;
+  onOpenVideo?: (path: string) => Promise<OpenVideoPreview>;
 };
 
 type FilePreviewState = {
@@ -352,6 +354,7 @@ function MessageBubbleComponent({
   onReadTurnDiff,
   onReadVisualization,
   onReadPreviewImage,
+  onOpenVideo,
   onRetryImage, onEditMessage, editDisabled,
 }: MessageBubbleProps) {
   const [imageExpanded, setImageExpanded] = useState(false);
@@ -544,7 +547,7 @@ function MessageBubbleComponent({
       <details data-timeline-id={item.id} className={`progress-card${active ? ' live' : ''}`} open>
         <summary>{t('处理过程', 'Process')}</summary>
         <div className="progress-markdown">
-          <MessageMarkdown text={item.text} onReadTextFile={onReadTextFile} onDownloadFile={onDownloadFile} />
+          <MessageMarkdown text={item.text} onReadTextFile={onReadTextFile} onDownloadFile={onDownloadFile} onOpenVideo={onOpenVideo} />
         </div>
       </details>
     );
@@ -562,6 +565,7 @@ function MessageBubbleComponent({
           text={item.text}
           attachmentPath={item.attachment?.path}
           onPreviewImage={onReadPreviewImage ? openLocalFile : undefined}
+          onOpenVideo={onOpenVideo}
           onReadTextFile={onReadTextFile}
           onDownloadFile={openLocalFile}
         />}
@@ -689,7 +693,7 @@ function MessageBubbleComponent({
               )}
               {filePreview.status === 'ready' && filePreview.kind === 'markdown' && (
                 <article className="message assistant markdown-preview-content">
-                  <MessageMarkdown filePreview text={filePreview.content} basePath={filePreview.path} onReadTextFile={onReadTextFile} onDownloadFile={openLocalFile} onPreviewImage={onReadPreviewImage ? openLocalFile : undefined} />
+                  <MessageMarkdown filePreview text={filePreview.content} basePath={filePreview.path} onReadTextFile={onReadTextFile} onDownloadFile={openLocalFile} onPreviewImage={onReadPreviewImage ? openLocalFile : undefined} onOpenVideo={onOpenVideo} />
                 </article>
               )}
               {filePreview.status === 'ready' && filePreview.kind === 'image' && (
@@ -814,6 +818,7 @@ function messageBubblePropsEqual(left: MessageBubbleProps, right: MessageBubbleP
     && left.onReadTurnDiff === right.onReadTurnDiff
     && left.onReadVisualization === right.onReadVisualization
     && left.onReadPreviewImage === right.onReadPreviewImage
+    && left.onOpenVideo === right.onOpenVideo
     && left.onRetryImage === right.onRetryImage
     && messagePresentationEqual(left.item, right.item);
 }

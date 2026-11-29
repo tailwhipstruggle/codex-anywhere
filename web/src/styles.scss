@@ -458,6 +458,21 @@ input:not([type='range']):focus, textarea:focus { border-color: $focus !importan
   &:disabled { opacity: .42; }
   .sidebar-tool-icon { width: 13px; height: 13px; stroke-width: 1.9; }
 }
+.session-compact-button {
+  flex: 0 0 auto; min-height: 24px; padding: 0 6px; border: 1px solid #293448; border-radius: 6px;
+  color: #aebbd0; background: rgba(20, 28, 41, .7); font-size: 10px;
+  @include interaction.hover(':not(:disabled)') { color: #d9e5f9; background: rgba(67, 94, 139, .2); }
+  &:focus-visible { outline: 2px solid #6798ff; outline-offset: 1px; }
+  &:disabled { opacity: .55; }
+}
+.local-video-preview {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%;
+  > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+  > button { padding: 4px 8px; border: 1px solid #293448; border-radius: 6px; color: #b6c7e3; background: #161e2b; font-size: 12px; }
+  > button:focus-visible { outline: 2px solid #6798ff; outline-offset: 1px; }
+  > video { display: block; flex-basis: 100%; width: 100%; max-height: 55vh; background: #080b10; border-radius: 8px; }
+  > .local-video-error { flex-basis: 100%; color: #f3aeaa; }
+}
 .conversation-title > span {
   flex: 0 0 auto;
   padding: 2px 6px;

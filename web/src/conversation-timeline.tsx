@@ -10,6 +10,7 @@ import { t } from './i18n';
 import type { TextPreviewDocument, TurnDiffDocument } from './app-types';
 import type { QuestionReply } from '../../src/shared/async-questions';
 import { AsyncQuestionCard } from './async-question-card';
+import type { OpenVideoPreview } from './video-preview';
 
 const MessageBubble = lazy(() => import('./message-bubble').then((module) => ({
   default: module.MessageBubble,
@@ -50,6 +51,7 @@ type ConversationTimelineProps = {
   onReadTurnDiff: (turnId: string) => Promise<TurnDiffDocument>;
   onReadVisualization: (path: string) => Promise<string>;
   onReadPreviewImage: (path: string) => Promise<string>;
+  onOpenVideo?: (path: string) => Promise<OpenVideoPreview>;
 };
 
 export const ConversationTimeline = memo(function ConversationTimeline({
@@ -81,6 +83,7 @@ export const ConversationTimeline = memo(function ConversationTimeline({
   onReadTurnDiff,
   onReadVisualization,
   onReadPreviewImage,
+  onOpenVideo,
 }: ConversationTimelineProps) {
   const olderHistorySentinelRef = useRef<HTMLButtonElement | null>(null);
   const questionAnswers = useMemo(() => new Map([...timeline.flatMap((item) => (
@@ -179,6 +182,7 @@ export const ConversationTimeline = memo(function ConversationTimeline({
               onReadTurnDiff={onReadTurnDiff}
               onReadVisualization={onReadVisualization}
               onReadPreviewImage={onReadPreviewImage}
+              onOpenVideo={onOpenVideo}
             />
           ))}
         </Suspense>

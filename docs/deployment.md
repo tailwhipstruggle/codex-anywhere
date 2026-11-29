@@ -261,6 +261,22 @@ daemon is a separate endpoint and does not attach to this Desktop process. For f
 separate Connector-owned workload, use the headless mode. For reviewing actions on the existing
 Desktop-controlled chat from a phone, use the official paired mobile client. [App Server](https://developers.openai.com/codex/app-server/) · [Remote connections](https://learn.chatgpt.com/docs/remote-connections)
 
+### Optional shared App Server controls
+
+If your primary Codex client already uses a shared App Server on this computer, the Desktop connector
+can subscribe to that **same process** for approval requests and manual compaction. Set these environment
+variables on the connector process before starting it:
+
+| Variable | Value |
+| --- | --- |
+| `CODEX_SHARED_APP_SERVER_URL` | Authenticated App Server WebSocket on `127.0.0.1` or `::1` |
+| `CODEX_SHARED_APP_SERVER_TOKEN_FILE` | Absolute path to the file holding the App Server bearer token |
+
+For an isolated validation server, use `codex app-server --listen ws://127.0.0.1:4500 --ws-auth capability-token --ws-token-file /absolute/path/to/token`. Connect the primary client to that listener before starting the test chat. The `codex --remote` terminal client is suitable for testing. The connector subscribes only to chats the configured server reports as loaded. Decisions use the original request ID and grant requested permissions for one turn at most. Use a shared server configured by the primary client to control its live chats.
+
+Linked MP4 and WebM files in chat can be previewed in a browser with Service Worker support over HTTPS.
+Playback and seeking read bounded byte ranges through the existing encrypted connector channel.
+
 Desktop permission snapshots are read-only even when the chat uses a worktree or folder outside the
 connector's execution roots. Missing current metadata is labelled unknown and offers the Desktop
 action. Neither this display path nor its snapshot token authorizes a cold writer outside those roots.
@@ -305,6 +321,8 @@ session on each node and confirm that returning to the other node never mixes th
 verify that the public URL uses the intended transport and that `ECS-IP:3300` is unreachable externally.
 
 Desktop session project labels follow the local Desktop project's ID and configured name, independently of the execution directory. Moving a chat, renaming a project or using a worktree updates the sidebar through the existing metadata refresh. Until Desktop metadata is available, the label shows Project pending; an explicitly unassigned chat shows No project. Headless connectors retain working-directory labels. These display labels never change the session's working directory or execution permissions.
+
+Set `CODEX_ALLOW_DESKTOP_PROJECTS=1` on a Desktop connector to offer saved local Desktop projects in the new-session picker. The connector resolves the selected project ID against the live Desktop list and starts the chat in that project's directory. Manually entered directories still use the connector's configured roots.
 
 ## Operate and update
 

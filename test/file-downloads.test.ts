@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {
-  mkdir, mkdtemp, readFile, rm, writeFile,
+  mkdir, mkdtemp, readFile, rm, rmdir, writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,37 @@ import {
   MAX_MARKDOWN_PREVIEW_BYTES,
   DownloadManager,
 } from '../src/connector/file-downloads.js';
+
+test('video previews authorize seeking without changing normal download capabilities', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'bridge-video-test-'));
+  const path = join(directory, 'clip.mp4');
+  const wrongPath = join(directory, 'renamed.mp4');
+  const downloads = new DownloadManager({ auditPath: null });
+  try {
+    const bytes = Buffer.alloc(5000, 0x5a);
+    Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex').copy(bytes);
+    await writeFile(path, bytes);
+    await writeFile(wrongPath, 'ordinary text with a video extension');
+    await assert.rejects(() => downloads.open({ path, confirmed: true }, 'a'), /download_path_not_allowed/);
+    await assert.rejects(() => downloads.open({ path: wrongPath, confirmed: true }, 'a', 'video'), /video_preview_type_invalid/);
+    const video = await downloads.open({ path, confirmed: true }, 'a', 'video');
+    assert.equal(video.mimeType, 'video/mp4');
+    await assert.rejects(() => downloads.read({ ...video, offset: 0 }, 'a'), /download_capability_invalid/);
+    await assert.rejects(() => downloads.readVideo({ ...video, offset: 0, length: 24 }, 'b'), /download_capability_invalid/);
+    for (const offset of [4500, 0, 240]) {
+      const chunk = await downloads.readVideo({ ...video, offset, length: 42 }, 'a');
+      assert.equal(chunk.offset, offset);
+      assert.deepEqual(Buffer.from(chunk.data, 'base64'), bytes.subarray(offset, offset + 42));
+    }
+    await writeFile(path, bytes.subarray(0, 4900));
+    await assert.rejects(() => downloads.readVideo({ ...video, offset: 0, length: 42 }, 'a'), /download_file_changed/);
+  } finally {
+    await downloads.closeAll();
+    await rm(path, { force: true });
+    await rm(wrongPath, { force: true });
+    await rmdir(directory);
+  }
+});
 
 test('arbitrary local files download through a client-bound capability without an extension allowlist', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'bridge-download-test-'));

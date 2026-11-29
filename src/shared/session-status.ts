@@ -3,6 +3,8 @@ export type SessionProject =
   | { status: 'unassigned' }
   | { status: 'unavailable' };
 
+export type SavedLocalProject = { id: string; name: string; cwd: string };
+
 export type SessionStatusSnapshot = {
   revision: number;
   threads: { id: string; status: string; project?: SessionProject }[];

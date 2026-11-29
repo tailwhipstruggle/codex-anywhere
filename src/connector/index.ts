@@ -3,6 +3,7 @@ import { BrowserSessionBroker } from '../browser-control/session-broker.js';
 import { startBrowserEndpoint } from '../browser-control/local-endpoint.js';
 import { CodexAppServer } from './codex-app-server.js';
 import { CodexDesktopClient } from './codex-desktop.js';
+import { SharedAppServerControls } from './shared-app-server-controls.js';
 import { readImageAttachment, saveImageAttachment, resolveNativeImageAttachment } from './attachments.js';
 import { desktopSummary } from './desktop-controls.js';
 import { FileUploadManager, UPLOAD_DIRECTORY } from './file-uploads.js';
@@ -36,6 +37,8 @@ const {
   networkAccess,
   allowFullAccess,
   allowAnyFileDownload,
+  allowDesktopProjects,
+  sharedAppServer,
 } = loadConnectorConfig();
 const deviceIdentity = loadOrCreateConnectorDeviceIdentity();
 const instanceLock = await acquireConnectorInstanceLock();
@@ -55,6 +58,7 @@ const codex = new CodexAppServer({
 const desktop = mode === 'desktop' ? new CodexDesktopClient({
   messageModelSettingsPath: connectorDesktopMessageModelSettingsPath(deviceId),
 }) : null;
+const sharedControls = mode === 'desktop' && sharedAppServer ? new SharedAppServerControls(sharedAppServer) : undefined;
 const downloads = new DownloadManager({
   allowedRoots: [...allowedRoots, generatedImagesDirectory(), visualizationsDirectory(), UPLOAD_DIRECTORY],
   allowAnyFileDownload,
@@ -69,6 +73,7 @@ const handleRequest = createRequestHandler({
   browser,
   codex,
   desktop,
+  sharedControls,
   fileUploads: new FileUploadManager(),
   attachments: {
     save: saveImageAttachment,
@@ -82,6 +87,7 @@ const handleRequest = createRequestHandler({
   mode,
   networkAccess,
   allowFullAccess,
+  allowDesktopProjects,
 });
 const secureChannels = new ConnectorSecureChannels({
   identity: deviceIdentity,
@@ -193,6 +199,7 @@ async function shutdown() {
   secureChannels.clear();
   socket?.close(1000, 'connector shutdown');
   desktop?.close();
+  sharedControls?.close();
   await downloads.closeAll();
   await codex.close();
   await connectorLock.close();

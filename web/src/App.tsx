@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { SessionStatusOverlay, type SessionStatusSnapshot } from '../../src/shared/session-status';
+import { SessionStatusOverlay, type SavedLocalProject, type SessionStatusSnapshot } from '../../src/shared/session-status';
 import {
   attachLatestAssistantFileChanges,
   appendStreamedMessageText,
@@ -297,11 +297,16 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
   } = useConversationExecution();
   const [creatingNewSession, setCreatingNewSession] = useState(false);
   const [newSessionDialogOpen, setNewSessionDialogOpen] = useState(false);
+  const [newSessionProjectId, setNewSessionProjectId] = useState('');
+  const [savedProjects, setSavedProjects] = useState<SavedLocalProject[]>([]);
+  const [projectListState, setProjectListState] = useState<'idle' | 'loading' | 'failed'>('idle');
+  const newSessionProjectCallerRef = useRef('');
   const [renameDialogOpen, setRenameDialogOpen] = useState(false);
   const [archiveTarget, setArchiveTarget] = useState<{ id: string; title: string; environment: string; cancelPendingApproval?: boolean } | null>(null);
   const [lastArchived, setLastArchived] = useState<{ id: string; title: string; environment: string } | null>(null);
   const [restoringSession, setRestoringSession] = useState(false);
   const [restoreError, setRestoreError] = useState('');
+  const [compactingThread, setCompactingThread] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ session: Session; environmentId: string } | null>(null);
   const deletedSessionsRef = useRef(new Map<string, Set<string>>());
   const [newSessionPrompt, setNewSessionPrompt] = useState('');
@@ -552,7 +557,7 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
   const { fileDownload, downloadLocalFile, cancelFileDownload } = useFileTransfer({
     online, request, reportTimelineError, environmentIdRef, selectedRequestRef, connectorOnlineRef, secureChannelRef,
   });
-  const { readVisualization, readTextFile, readTurnDiff, readPreviewImage } = useFilePreviews(request, threadId);
+  const { readVisualization, readTextFile, readTurnDiff, readPreviewImage, openVideo } = useFilePreviews(request, threadId);
 
   const {
     connectorStatus,
@@ -1545,6 +1550,7 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
     setSessionSearch('');
     setSearchOpen(false);
     closeNewSessionDialog();
+    setNewSessionProjectId('');
     setRenameDialogOpen(false);
     setNewSessionCwd(() => {
       const stored = loadEnvironmentValue(NEW_SESSION_CWD_KEY, nextEnvironmentId) || '';
@@ -1572,6 +1578,8 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
   }, []);
 
   const beginNewSession = useCallback(() => {
+    newSessionProjectCallerRef.current = threadIdRef.current || '';
+    setNewSessionProjectId('');
     const savedMode = normalizePermissionMode(loadEnvironmentValue(SESSION_PERMISSION_MODE_KEY, environmentIdRef.current));
     setNewSessionPermissionMode(savedMode === 'full' && !connectorStatus?.capabilities.fullAccess ? 'ask' : savedMode);
     setNewSessionPrompt('');
@@ -1637,6 +1645,23 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
       ? { ...session, title: renamed.title }
       : session));
   }, [request]);
+
+  const compactSession = useCallback(async () => {
+    const target = threadIdRef.current;
+    const selection = selectedRequestRef.current;
+    if (!target || compactingThread) return;
+    setCompactingThread(target);
+    const isCurrent = () => isCurrentSessionRequest(target, threadIdRef.current, selection, selectedRequestRef.current);
+    try {
+      const result = await request<{ threadId: string; compacted: boolean }>('session.compact', { threadId: target }, { timeoutMs: 270_000 });
+      if (result.threadId !== target || result.compacted !== true) throw new Error('session_compact_unconfirmed');
+      if (isCurrent()) await loadHistory(target, null, selection);
+    } catch (error) {
+      if (isCurrent()) reportTimelineError(error);
+    } finally {
+      setCompactingThread(null);
+    }
+  }, [compactingThread, loadHistory, reportTimelineError, request]);
 
   const beginDeleteSession = useCallback((session: Session) => {
     setDeleteTarget({ session, environmentId: environmentIdRef.current });
@@ -1911,6 +1936,9 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
         ...(steering && activeTurnIdRef.current ? { expectedTurnId: activeTurnIdRef.current } : {}),
         ...(steering ? {} : {
           cwd: isExistingSession ? '' : projectCwd,
+          ...(!isExistingSession && newSessionProjectId ? {
+            projectId: newSessionProjectId, projectCallerThreadId: newSessionProjectCallerRef.current,
+          } : {}),
           ...(selectedPermissionMode && selectedPermissionMode !== 'custom' ? { permissionMode: selectedPermissionMode } : {}),
           ...(directDesktopDelivery ? { preferDesktop: true } : {}),
         }),
@@ -1932,7 +1960,7 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
           const createdSession = {
             id: data.threadId,
             title: visibleText.split(/\r?\n/, 1)[0]?.slice(0, 80) || t('新会话', 'New session'),
-            cwd: projectCwd,
+            cwd: data.cwd || projectCwd,
             ...(connectorStatus?.mode === 'desktop' ? { project: { status: 'unavailable' as const } } : {}),
             updatedAt: Date.now(),
             status: 'inProgress',
@@ -2020,7 +2048,7 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
       if (attachment) setUploadProgress(null);
     }
   }, [
-    addTimeline, connectorStatus, executionState, modelConfig, newSessionCwd, ownedTurnThreadId, pendingAttachment,
+    addTimeline, connectorStatus, executionState, modelConfig, newSessionCwd, newSessionProjectId, ownedTurnThreadId, pendingAttachment,
     permissionConfig, prompt, threadId,
     loadHistory, refreshSessions, rememberAttachment, rememberImage, reportTimelineError, request, resetExecution, running,
     updateExecution, updateSessionAttention, uploading,
@@ -2209,6 +2237,27 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
     finally { setRefreshingApproval(false); }
   }, []);
 
+  useEffect(() => {
+    if (!newSessionDialogOpen || !online || !connectorStatus?.capabilities.desktopProjects) {
+      setSavedProjects([]);
+      setProjectListState('idle');
+      return;
+    }
+    let current = true;
+    setProjectListState('loading');
+    void request<{ projects: SavedLocalProject[] }>('projects.list', { callerThreadId: newSessionProjectCallerRef.current })
+      .then(({ projects }) => {
+        if (!current) return;
+        setSavedProjects(projects);
+        setProjectListState('idle');
+      }).catch(() => {
+        if (!current) return;
+        setSavedProjects([]);
+        setProjectListState('failed');
+      });
+    return () => { current = false; };
+  }, [connectorStatus?.capabilities.desktopProjects, environmentId, newSessionDialogOpen, online, request]);
+
   const existingProjects = useMemo(() => {
     const seen = new Set<string>();
     const projects: string[] = [];
@@ -2221,9 +2270,17 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
     }
     return projects;
   }, [sessions]);
-  const selectedExistingProject = existingProjects.find((project) => (
-    project.toLocaleLowerCase() === newSessionCwd.trim().toLocaleLowerCase()
-  )) || '';
+  const projectPathKey = (path: string) => connectorStatus?.platform === 'win32'
+    ? path.replace(/\\/g, '/').replace(/\/$/, '').toLowerCase() : path;
+  const savedProjectPaths = new Set(savedProjects.map(project => projectPathKey(project.cwd)));
+  const projectOptions = [
+    ...savedProjects.map(project => ({ value: `project:${project.id}`, label: project.name, description: project.cwd })),
+    ...existingProjects.filter(path => !savedProjectPaths.has(projectPathKey(path)))
+      .map(path => ({ value: `directory:${path}`, label: projectLabel(path), description: path })),
+  ];
+  const selectedExistingProject = newSessionProjectId ? `project:${newSessionProjectId}`
+    : projectOptions.find(option => option.value.startsWith('directory:')
+      && projectPathKey(option.description) === projectPathKey(newSessionCwd.trim()))?.value || '';
   const steeringAvailable = canSteerOwnedTurn(
     running, executionState, ownedTurnThreadId, threadId,
   );
@@ -2320,30 +2377,32 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
               <span>{t('选择项目并发送第一条消息；创建前，当前会话保持不变。', 'Choose a project and send the first message. The current session stays unchanged until creation.')}</span>
             </header>
             <div className="new-session-dialog-body">
-              {existingProjects.length > 0 && (
-                <div className="new-session-field">
-                  <span>{t('已有项目', 'Existing project')}</span>
-                  <CustomSelect
-                    value={selectedExistingProject}
-                    ariaLabel={t('选择已有项目', 'Select an existing project')}
-                    options={[
-                      { value: '', label: t('手动输入其他目录', 'Enter another directory') },
-                      ...existingProjects.map((project) => ({
-                        value: project,
-                        label: projectLabel(project),
-                        description: project,
-                      })),
-                    ]}
-                    onChange={setNewSessionCwd}
-                  />
-                </div>
-              )}
+              <div className="new-session-field">
+                <span>{t('项目', 'Project')}</span>
+                <CustomSelect
+                  value={selectedExistingProject}
+                  ariaLabel={t('选择项目', 'Select a project')}
+                  options={[
+                    { value: '', label: t('手动输入其他目录', 'Enter a directory') },
+                    ...projectOptions,
+                  ]}
+                  onChange={value => {
+                    const selected = projectOptions.find(option => option.value === value);
+                    setNewSessionProjectId(value.startsWith('project:') ? value.slice('project:'.length) : '');
+                    setNewSessionCwd(selected?.description || '');
+                    setNewSessionError('');
+                  }}
+                />
+                {projectListState === 'loading' && <small role="status">{t('正在加载已保存的项目…', 'Loading saved projects…')}</small>}
+                {projectListState === 'failed' && <small role="status">{t('暂时无法读取 Codex 桌面端项目。', 'Saved Codex Desktop projects are temporarily unavailable.')}</small>}
+              </div>
               <label className="new-session-field" htmlFor="new-session-cwd">
                 <span>{t('项目目录', 'Project directory')}</span>
                 <input
                   id="new-session-cwd"
                   value={newSessionCwd}
                   onChange={(event) => {
+                    setNewSessionProjectId('');
                     setNewSessionCwd(event.target.value);
                     setNewSessionError('');
                   }}
@@ -2483,6 +2542,14 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
                 </button>
               )}
               <span>{environmentShortName(environmentId, environmentLabels)}</span>
+              {threadId && activeSession?.canAcceptDirectInput !== false && connectorStatus?.capabilities.sessionCompact && (
+                <button type="button" className="session-compact-button"
+                  disabled={!online || executionActive || Boolean(compactingThread)
+                    || isSessionRunning(activeSession?.status) || sessionAttention[threadId] === 'running'}
+                  onClick={() => void compactSession()} aria-label={t('压缩上下文', 'Compact context')}>
+                  {compactingThread === threadId ? t('正在压缩…', 'Compacting…') : t('压缩', 'Compact')}
+                </button>
+              )}
               {threadId && connectorStatus?.capabilities.sessionArchive && (
                 <button type="button" className="session-rename-button" disabled={!online || (executionActive && !(approval?.actionable === false && connectorStatus.capabilities.sessionArchivePendingApproval))}
                   aria-label={t('归档会话', 'Archive session')} title={t('归档会话', 'Archive session')}
@@ -2570,6 +2637,7 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
           onReadTurnDiff={readTurnDiff}
           onReadVisualization={readVisualization}
           onReadPreviewImage={readPreviewImage}
+          onOpenVideo={connectorStatus?.capabilities.videoPreview ? openVideo : undefined}
         />
         <div className="execution-strip">
           {(deliveryReceipt || (!compactionStartedAt && executionActive)) && (

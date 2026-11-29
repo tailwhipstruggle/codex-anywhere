@@ -1,6 +1,7 @@
-import { delimiter } from 'node:path';
+import { delimiter, isAbsolute } from 'node:path';
 import { normalizeAuthDeviceId } from '../shared/auth.js';
 import { normalizeBridgeUrl } from '../shared/protocol.js';
+import type { SharedAppServerConfig } from './shared-app-server-controls.js';
 
 export type ConnectorConfig = {
   token: string;
@@ -13,6 +14,8 @@ export type ConnectorConfig = {
   networkAccess: boolean;
   allowFullAccess: boolean;
   allowAnyFileDownload: boolean;
+  allowDesktopProjects: boolean;
+  sharedAppServer?: SharedAppServerConfig;
 };
 
 export function loadConnectorConfig(
@@ -39,6 +42,16 @@ export function loadConnectorConfig(
   if (configuredMode && configuredMode !== 'desktop' && configuredMode !== 'headless') {
     throw new Error('CODEX_CONNECTOR_MODE must be desktop or headless');
   }
+  const sharedUrl = environment.CODEX_SHARED_APP_SERVER_URL?.trim();
+  const sharedTokenFile = environment.CODEX_SHARED_APP_SERVER_TOKEN_FILE?.trim();
+  let sharedAppServer: SharedAppServerConfig | undefined;
+  if (sharedUrl || sharedTokenFile) {
+    const url = new URL(normalizeBridgeUrl(sharedUrl));
+    if (!['127.0.0.1', '[::1]'].includes(url.hostname) || !sharedTokenFile || !isAbsolute(sharedTokenFile)) {
+      throw new Error('Configure a loopback CODEX_SHARED_APP_SERVER_URL and an absolute CODEX_SHARED_APP_SERVER_TOKEN_FILE');
+    }
+    sharedAppServer = { url: url.href, tokenFile: sharedTokenFile };
+  }
 
   return {
     token,
@@ -52,5 +65,7 @@ export function loadConnectorConfig(
     networkAccess: environment.CODEX_NETWORK_ACCESS === '1',
     allowFullAccess: environment.CODEX_ALLOW_FULL_ACCESS === '1',
     allowAnyFileDownload: environment.CODEX_ALLOW_ANY_FILE_DOWNLOAD === '1',
+    allowDesktopProjects: environment.CODEX_ALLOW_DESKTOP_PROJECTS === '1',
+    ...(sharedAppServer ? { sharedAppServer } : {}),
   };
 }
