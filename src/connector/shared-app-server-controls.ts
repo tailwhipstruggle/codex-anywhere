@@ -13,6 +13,11 @@ type Approval = {
 const requestTimeout = 12_000;
 const watchedThreadLimit = 8;
 const watchIdleMs = 60_000;
+// How long the managed thread may sit untouched (no watch/message/
+// approval activity) before the keeper checks it back in — archive +
+// unarchive on the shared server — so another interface (e.g. Codex
+// Desktop) can resume it. Re-checkout is automatic on the next watch.
+const managedReleaseIdleMs = 5 * 60_000;
 const approvalKinds: Record<string, string> = {
   'item/commandExecution/requestApproval': 'command',
   'item/fileChange/requestApproval': 'file-change',
@@ -32,6 +37,9 @@ export class SharedAppServerControls {
   private idleSweep: NodeJS.Timeout | undefined;
   private managedRefresh: NodeJS.Timeout | undefined;
   private refreshingManaged = false;
+  private managedReleased = false;
+  private managedRelease: Promise<void> | null = null;
+  private managedUnarchivePending = false;
   private accountUsage = new AccountUsageReader(async (method, params) => {
     await this.connect();
     return this.call(method, params);
@@ -47,15 +55,73 @@ export class SharedAppServerControls {
     const threadId = this.config.managedThreadId;
     if (!threadId || this.managedRefresh) return;
     const refresh = async () => {
-      if (this.refreshingManaged || this.subscriptions.has(threadId)) return;
+      if (this.refreshingManaged || this.managedRelease
+        || (!this.managedUnarchivePending && (this.managedReleased || this.subscriptions.has(threadId)))) return;
       this.refreshingManaged = true;
-      try { await this.watch(threadId); }
+      try {
+        if (this.managedUnarchivePending) await this.finishManagedRelease(threadId);
+        else await this.watch(threadId);
+      }
       catch { /* Retry after the prior writer releases or the server reconnects. */ }
       finally { this.refreshingManaged = false; }
     };
     this.managedRefresh = setInterval(() => { void refresh(); }, 8_000);
     this.managedRefresh.unref();
     void refresh();
+  }
+
+  private finishManagedRelease(threadId: string) {
+    return this.managedRelease ?? this.runManagedRelease(async () => {
+      await this.connect();
+      await this.unarchiveManaged(threadId);
+    });
+  }
+
+  private async unarchiveManaged(threadId: string) {
+    await this.call('thread/unarchive', { threadId });
+    this.managedUnarchivePending = false;
+  }
+
+  private runManagedRelease(release: () => Promise<void>) {
+    this.managedRelease = release().finally(() => { this.managedRelease = null; });
+    return this.managedRelease;
+  }
+
+  private releaseManaged(threadId: string, subscription: { ready: Promise<Frame>; touched: number }) {
+    return this.runManagedRelease(async () => {
+      await subscription.ready;
+      const { thread } = await this.call('thread/read', { threadId });
+      if (thread?.id !== threadId || thread.status?.type !== 'idle'
+        || this.subscriptions.get(threadId) !== subscription
+        || this.compacting.has(threadId) || this.hasApproval(threadId)) return;
+      this.managedReleased = true;
+      this.managedUnarchivePending = true;
+      try {
+        try {
+          await this.call('thread/archive', { threadId });
+        } catch (error) {
+          // A server rejection is definite. A lost acknowledgement needs cleanup.
+          if (error instanceof Error && ['shared_app_server_request_rejected', 'shared_app_server_existing_writer'].includes(error.message)) {
+            this.managedReleased = false;
+            this.managedUnarchivePending = false;
+          }
+          throw error;
+        }
+        const loaded = await this.call('thread/loaded/list');
+        if (!Array.isArray(loaded.data) || loaded.data.includes(threadId)) {
+          throw new Error('shared_app_server_release_unconfirmed');
+        }
+      } finally {
+        if (this.managedUnarchivePending) {
+          this.subscriptions.delete(threadId);
+          await this.unarchiveManaged(threadId);
+        }
+      }
+    });
+  }
+
+  private hasApproval(threadId: string) {
+    return [...this.approvals.values()].some(approval => approval.threadId === threadId);
   }
 
   private connect() {
@@ -161,6 +227,10 @@ export class SharedAppServerControls {
 
   private async watch(threadId: string) {
     if (this.config.managedThreadId && !this.manages(threadId)) return null;
+    if (this.manages(threadId)) {
+      await this.managedRelease?.catch(() => {});
+      if (this.managedUnarchivePending) await this.finishManagedRelease(threadId);
+    }
     await this.connect();
     const existing = this.subscriptions.get(threadId);
     if (existing) {
@@ -182,7 +252,7 @@ export class SharedAppServerControls {
     if (this.subscriptions.size >= watchedThreadLimit) throw new Error('shared_app_server_subscription_limit');
     const joining = this.call('thread/resume', { threadId, excludeTurns: true });
     this.subscriptions.set(threadId, { ready: joining, touched: Date.now() });
-    try { return (await joining).thread; }
+    try { const joined = await joining; if (this.manages(threadId)) this.managedReleased = false; return joined.thread; }
     catch (error) {
       if (this.subscriptions.get(threadId)?.ready === joining) this.subscriptions.delete(threadId);
       throw error;
@@ -190,6 +260,18 @@ export class SharedAppServerControls {
   }
 
   private async prune() {
+    // Managed-thread idle check-in: untouched past the release window
+    // with no pending approval and no compaction running, the managed
+    // thread is handed back so other interfaces can resume it. The
+    // keeper leaves it alone until the next watch() checks it out.
+    const managedId = this.config.managedThreadId;
+    if (managedId && !this.managedReleased && !this.managedRelease && !this.compacting.has(managedId)) {
+      const managedSub = this.subscriptions.get(managedId);
+      if (managedSub && managedSub.touched < Date.now() - managedReleaseIdleMs
+        && !this.hasApproval(managedId)) {
+        await this.releaseManaged(managedId, managedSub).catch(() => {});
+      }
+    }
     const expired = Date.now() - watchIdleMs;
     for (const [threadId, subscription] of this.subscriptions) {
       if (this.manages(threadId) || subscription.touched >= expired || this.compacting.has(threadId)) continue;

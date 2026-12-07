@@ -271,11 +271,23 @@ variables on the connector process before starting it:
 | --- | --- |
 | `CODEX_SHARED_APP_SERVER_URL` | Authenticated App Server WebSocket on `127.0.0.1` or `::1` |
 | `CODEX_SHARED_APP_SERVER_TOKEN_FILE` | Absolute path to the file holding the App Server bearer token |
+| `CODEX_SHARED_APP_SERVER_THREAD_ID` | Optional saved thread UUID to resume and handle on the shared server once its previous writer releases it |
 
-For an isolated validation server, use `codex app-server --listen ws://127.0.0.1:4500 --ws-auth capability-token --ws-token-file /absolute/path/to/token`. Connect the primary client to that listener before starting the test chat. The `codex --remote` terminal client is suitable for testing. The connector subscribes only to chats the configured server reports as loaded. Decisions use the original request ID and grant requested permissions for one turn at most. Use a shared server configured by the primary client to control its live chats.
+For an isolated validation server, use `codex app-server --listen ws://127.0.0.1:4500 --ws-auth capability-token --ws-token-file /absolute/path/to/token`. Connect the primary client to that listener before starting the test chat. The `codex --remote` terminal client is suitable for testing. Without a managed thread ID, the connector subscribes to chats already loaded on the configured server. A configured managed chat can be resumed on demand. After five minutes without use, the connector releases its writer if the chat is idle and has no pending approval, then restores the chat to the active list. If the process terminates between archive and restore, unarchive the chat in Codex before reopening it. Approval decisions use the original request ID and grant requested permissions for one turn at most.
 
 Linked MP4 and WebM files in chat can be previewed in a browser with Service Worker support over HTTPS.
 Playback and seeking read bounded byte ranges through the existing encrypted connector channel.
+
+### Usage panel
+
+Open **Usage** in the sidebar or tap the context indicator. The panel shows the connected Codex account's
+allowance and reset time alongside token totals recorded for the selected chat.
+
+To also show billed OpenAI API spend, set `CODEX_API_COSTS_ADMIN_KEY_FILE` to the absolute path of a local
+file containing an authorized API organization admin key, and restart the connector. Optionally set
+`CODEX_API_COSTS_PROJECT_ID` to limit the view to one API project. The connector sends the key only to the
+official OpenAI Costs API and returns spend totals to paired browsers. Costs use UTC days and are separate
+from ChatGPT subscription allowance.
 
 Desktop permission snapshots are read-only even when the chat uses a worktree or folder outside the
 connector's execution roots. Missing current metadata is labelled unknown and offers the Desktop
