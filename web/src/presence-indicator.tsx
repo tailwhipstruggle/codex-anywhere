@@ -9,6 +9,7 @@ type PresenceIndicatorProps = {
   executionState: ExecutionState;
   statusText: string;
   contextUsage: ContextUsage | null;
+  onOpenUsage?: () => void;
 };
 
 const CONTEXT_RING_COLOR_STOPS = [
@@ -50,13 +51,14 @@ export function PresenceIndicator({
   executionState,
   statusText,
   contextUsage,
+  onOpenUsage,
 }: PresenceIndicatorProps) {
   const stateLabel = presenceLabel(online, executionState, statusText);
   const { percent, detail } = contextUsagePresentation(contextUsage);
   const contextLabel = detail
     ? t(`上下文 ${percent === null ? '' : `${percent}% · `}${detail}`, `Context ${percent === null ? '' : `${percent}% · `}${detail}`)
     : '';
-  const label = [stateLabel, contextLabel].filter(Boolean).join(' · ');
+  const label = [onOpenUsage ? t('用量', 'Usage') : '', stateLabel, contextLabel].filter(Boolean).join(' · ');
   const ringTone = percent === null ? null : contextRingTone(percent);
   const ringStyle = ringTone ? {
     '--context-ring-color': ringTone.color,
@@ -70,6 +72,7 @@ export function PresenceIndicator({
       aria-live="polite"
       aria-label={label}
       title={label}
+      onClick={onOpenUsage}
       data-context-percent={percent ?? undefined}
     >
       <svg className="presence-context-ring" viewBox="0 0 30 30" aria-hidden="true">

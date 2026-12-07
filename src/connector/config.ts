@@ -2,6 +2,7 @@ import { delimiter, isAbsolute } from 'node:path';
 import { normalizeAuthDeviceId } from '../shared/auth.js';
 import { normalizeBridgeUrl } from '../shared/protocol.js';
 import type { SharedAppServerConfig } from './shared-app-server-controls.js';
+import type { ApiCostsConfig } from './api-costs.js';
 
 export type ConnectorConfig = {
   token: string;
@@ -16,6 +17,7 @@ export type ConnectorConfig = {
   allowAnyFileDownload: boolean;
   allowDesktopProjects: boolean;
   sharedAppServer?: SharedAppServerConfig;
+  apiCosts?: ApiCostsConfig;
 };
 
 export function loadConnectorConfig(
@@ -44,13 +46,23 @@ export function loadConnectorConfig(
   }
   const sharedUrl = environment.CODEX_SHARED_APP_SERVER_URL?.trim();
   const sharedTokenFile = environment.CODEX_SHARED_APP_SERVER_TOKEN_FILE?.trim();
+  const sharedThreadId = environment.CODEX_SHARED_APP_SERVER_THREAD_ID?.trim();
   let sharedAppServer: SharedAppServerConfig | undefined;
-  if (sharedUrl || sharedTokenFile) {
+  if (sharedUrl || sharedTokenFile || sharedThreadId) {
     const url = new URL(normalizeBridgeUrl(sharedUrl));
     if (!['127.0.0.1', '[::1]'].includes(url.hostname) || !sharedTokenFile || !isAbsolute(sharedTokenFile)) {
       throw new Error('Configure a loopback CODEX_SHARED_APP_SERVER_URL and an absolute CODEX_SHARED_APP_SERVER_TOKEN_FILE');
     }
-    sharedAppServer = { url: url.href, tokenFile: sharedTokenFile };
+    if (sharedThreadId && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sharedThreadId)) {
+      throw new Error('CODEX_SHARED_APP_SERVER_THREAD_ID must be a saved Codex thread UUID');
+    }
+    sharedAppServer = { url: url.href, tokenFile: sharedTokenFile, managedThreadId: sharedThreadId || undefined };
+  }
+  const apiCostsKeyFile = environment.CODEX_API_COSTS_ADMIN_KEY_FILE?.trim();
+  const apiCostsProject = environment.CODEX_API_COSTS_PROJECT_ID?.trim();
+  if (apiCostsKeyFile && !isAbsolute(apiCostsKeyFile)) throw new Error('CODEX_API_COSTS_ADMIN_KEY_FILE must be an absolute path');
+  if (apiCostsProject && (!apiCostsKeyFile || !/^proj_[a-zA-Z0-9_-]{1,120}$/.test(apiCostsProject))) {
+    throw new Error('CODEX_API_COSTS_PROJECT_ID must be an OpenAI API project ID and requires an admin key file');
   }
 
   return {
@@ -67,5 +79,6 @@ export function loadConnectorConfig(
     allowAnyFileDownload: environment.CODEX_ALLOW_ANY_FILE_DOWNLOAD === '1',
     allowDesktopProjects: environment.CODEX_ALLOW_DESKTOP_PROJECTS === '1',
     ...(sharedAppServer ? { sharedAppServer } : {}),
+    ...(apiCostsKeyFile ? { apiCosts: { keyFile: apiCostsKeyFile, projectId: apiCostsProject || undefined } } : {}),
   };
 }

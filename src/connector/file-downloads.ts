@@ -103,8 +103,9 @@ export class DownloadManager {
 
     const requestedPath = resolveDownloadPath(payload?.path);
     const path = await canonicalDownloadPath(requestedPath);
-    if (kind === 'download' && !this.allowAnyFileDownload && !await pathAllowedByRoots(path, this.allowedRoots)) {
-      throw new Error('download_path_not_allowed');
+    const unrestrictedDownload = kind === 'download' && this.allowAnyFileDownload;
+    if (!unrestrictedDownload && !await pathAllowedByRoots(path, this.allowedRoots)) {
+      throw new Error(kind === 'video' ? 'video_preview_path_not_allowed' : 'download_path_not_allowed');
     }
     const handle = await open(path, 'r').catch((error) => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('download_file_not_found');
@@ -217,8 +218,7 @@ export class DownloadManager {
       }
       throw error;
     });
-    // Explicit text previews may read any file available to this connector's OS user.
-    // Workspace roots still govern task directories and the separate download policy.
+    if (!await pathAllowedByRoots(path, this.allowedRoots)) throw new Error(`${errorPrefix}_path_not_allowed`);
     const handle = await open(path, 'r').catch((error) => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`${errorPrefix}_not_found`);
       throw error;

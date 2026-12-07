@@ -40,6 +40,7 @@ export function friendlyError(error: unknown) {
   if (message === 'shared_approval_expired') return t('此审批已不再等待，请刷新。', 'This approval is no longer pending. Refresh the chat.');
   if (message === 'shared_approval_unsupported') return t('请在 Codex 桌面端完成此审批。', 'Review this request in Codex Desktop.');
   if (message === 'shared_approval_unconfirmed') return t('未能确认审批结果，请刷新查看状态。', 'Codex did not confirm the decision. Refresh to check the request.');
+  if (message === 'shared_app_server_existing_writer') return t('桌面端仍在处理此会话。', 'Codex Desktop still owns this chat.');
   if (message.startsWith('shared_app_server_')) return t('共享 Codex 服务暂时无法处理此操作。', 'The shared Codex App Server could not handle this action.');
   if (message === 'session_archive_not_idle') return t('会话仍在运行、等待处理或状态未知，请确认空闲后再归档。', 'The task is running, waiting, or its status is unknown. Archive it when idle.');
   if (message === 'session_archive_unsupported') return t('当前节点不支持归档，请更新 PC 连接器。', 'Archiving is unavailable. Update the PC connector.');

@@ -4,6 +4,7 @@ import { startBrowserEndpoint } from '../browser-control/local-endpoint.js';
 import { CodexAppServer } from './codex-app-server.js';
 import { CodexDesktopClient } from './codex-desktop.js';
 import { SharedAppServerControls } from './shared-app-server-controls.js';
+import { ApiCostsReader } from './api-costs.js';
 import { readImageAttachment, saveImageAttachment, resolveNativeImageAttachment } from './attachments.js';
 import { desktopSummary } from './desktop-controls.js';
 import { FileUploadManager, UPLOAD_DIRECTORY } from './file-uploads.js';
@@ -39,6 +40,7 @@ const {
   allowAnyFileDownload,
   allowDesktopProjects,
   sharedAppServer,
+  apiCosts,
 } = loadConnectorConfig();
 const deviceIdentity = loadOrCreateConnectorDeviceIdentity();
 const instanceLock = await acquireConnectorInstanceLock();
@@ -59,8 +61,10 @@ const desktop = mode === 'desktop' ? new CodexDesktopClient({
   messageModelSettingsPath: connectorDesktopMessageModelSettingsPath(deviceId),
 }) : null;
 const sharedControls = mode === 'desktop' && sharedAppServer ? new SharedAppServerControls(sharedAppServer) : undefined;
+sharedControls?.startManaging();
+const fileRoots = [...allowedRoots, generatedImagesDirectory(), visualizationsDirectory(), UPLOAD_DIRECTORY];
 const downloads = new DownloadManager({
-  allowedRoots: [...allowedRoots, generatedImagesDirectory(), visualizationsDirectory(), UPLOAD_DIRECTORY],
+  allowedRoots: fileRoots,
   allowAnyFileDownload,
 });
 // Opt in per environment; no MCP listener or configuration change on stable installs.
@@ -74,11 +78,12 @@ const handleRequest = createRequestHandler({
   codex,
   desktop,
   sharedControls,
+  apiCosts: new ApiCostsReader(apiCosts),
   fileUploads: new FileUploadManager(),
   attachments: {
     save: saveImageAttachment,
     nativeInput: resolveNativeImageAttachment,
-    read: (payload) => readImageAttachment(payload),
+    read: (payload) => readImageAttachment(payload, { localRoots: fileRoots }),
   },
   visualizations: { read: readVisualization },
   downloads,

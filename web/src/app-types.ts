@@ -52,7 +52,7 @@ export type ConnectorStatus = {
   activeTurn: boolean;
   capabilities: { networkAccess: boolean; fullAccess: boolean; fileUpload?: boolean; sessionArchive?: boolean; sessionDelete?: boolean; sessionCompact?: boolean; videoPreview?: boolean;
     sessionArchivePendingApproval?: boolean; sessionRestore?: boolean; desktopNativeImages?: boolean; desktopNativeState?: boolean;
-    desktopProjects?: boolean };
+    desktopProjects?: boolean; usage?: boolean };
 };
 export type SessionPermissionConfig = {
   modeKnown?: boolean;

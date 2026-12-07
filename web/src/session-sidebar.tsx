@@ -29,6 +29,7 @@ type SessionSidebarProps = {
   onSearchChange: (search: string) => void;
   onEnvironmentChange: (environmentId: string) => void;
   onNewSession: () => void;
+  onOpenUsage?: () => void;
   onClose: () => void;
   onSelect: (session: Session) => void;
 };
@@ -54,6 +55,7 @@ export const SessionSidebar = memo(function SessionSidebar({
   onSearchChange,
   onEnvironmentChange,
   onNewSession,
+  onOpenUsage,
   onClose,
   onSelect,
 }: SessionSidebarProps) {
@@ -72,6 +74,7 @@ export const SessionSidebar = memo(function SessionSidebar({
       <div className="sidebar-head">
         <div><p className="eyebrow">CODEX ANYWHERE</p></div>
         <div className="sidebar-actions">
+          {onOpenUsage && <button className="sidebar-tool usage-launch" type="button" onClick={onOpenUsage}>{t('用量', 'Usage')}</button>}
           <button className="sidebar-tool" onClick={onNewSession} aria-label={t('新会话', 'New session')} title={t('新会话', 'New session')}>
             <SidebarIcon name="plus" />
           </button>

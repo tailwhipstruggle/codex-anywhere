@@ -1,7 +1,40 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { CodexDesktopClient } from '../src/connector/codex-desktop.js';
 import { friendlyError } from '../web/src/app-utils.js';
+
+test('interrupted history needs an exact Desktop turn and no Codex writer', async t => {
+  const writerLocksPath = await mkdtemp(join(tmpdir(), 'anywhere-writers-'));
+  t.after(() => rm(writerLocksPath, { recursive: true, force: true }));
+  const desktop = new CodexDesktopClient({ writerLocksPath });
+  const threadId = '00000000-0000-0000-0000-000000000001';
+  const writer = join(writerLocksPath, `${threadId}.lock`);
+  const payload = { thread: { id: threadId, status: { type: 'notLoaded' } },
+    turns: [{ id: 'latest', status: 'interrupted' }] };
+  let reads = 0;
+  desktop.callTool = async () => {
+    reads++;
+    return { success: true, contentItems: [{ text: JSON.stringify(payload) }] };
+  };
+  assert.equal(await desktop.isInterruptedTurn(threadId, 'latest'), false);
+  await writeFile(join(writerLocksPath, '.coordination.lock'), '');
+  await writeFile(writer, '');
+  assert.equal(await desktop.isInterruptedTurn(threadId, 'latest'), false);
+  assert.equal(reads, 0);
+  await unlink(writer);
+  assert.equal(await desktop.isInterruptedTurn(threadId, 'older'), false);
+  payload.thread.status.type = 'active';
+  assert.equal(await desktop.isInterruptedTurn(threadId, 'latest'), false);
+  payload.thread.status.type = 'notLoaded';
+  assert.equal(await desktop.isInterruptedTurn(threadId, 'latest'), true);
+  assert.equal(await desktop.isInterruptedTurn(threadId, 'latest'), true);
+  assert.equal(reads, 3);
+  await writeFile(writer, '');
+  assert.equal(await desktop.isInterruptedTurn(threadId, 'latest'), false);
+});
 
 function captureDesktop() {
   const desktop = new CodexDesktopClient();

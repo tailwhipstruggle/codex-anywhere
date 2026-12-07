@@ -1,4 +1,5 @@
 import { MessageEditDialog, type MessageEditPlan } from './message-edit-dialog';
+import { UsageDialog } from './usage-dialog';
 import {
   KeyboardEvent,
   Suspense,
@@ -297,6 +298,8 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
   } = useConversationExecution();
   const [creatingNewSession, setCreatingNewSession] = useState(false);
   const [newSessionDialogOpen, setNewSessionDialogOpen] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const openUsage = useCallback(() => { setUsageOpen(true); }, []);
   const [newSessionProjectId, setNewSessionProjectId] = useState('');
   const [savedProjects, setSavedProjects] = useState<SavedLocalProject[]>([]);
   const [projectListState, setProjectListState] = useState<'idle' | 'loading' | 'failed'>('idle');
@@ -2358,9 +2361,13 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
         onSearchChange={setSessionSearch}
         onEnvironmentChange={selectEnvironment}
         onNewSession={beginNewSession}
+        onOpenUsage={connectorStatus?.capabilities.usage ? openUsage : undefined}
         onClose={closeDrawer}
         onSelect={selectSession}
       />
+
+      {usageOpen && <UsageDialog key={`${environmentId}:${threadId ?? ''}`} threadId={threadId}
+        online={online} request={request} close={() => setUsageOpen(false)} />}
 
       {newSessionDialogOpen && (
         <div
@@ -2601,6 +2608,7 @@ export default function App({ initialPairingInput = null }: { initialPairingInpu
             executionState={executionState}
             statusText={statusText}
             contextUsage={contextUsage}
+            onOpenUsage={connectorStatus?.capabilities.usage ? openUsage : undefined}
           />
         </header>
 

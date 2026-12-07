@@ -33,6 +33,7 @@ type ImagePayload = {
 type AttachmentOptions = {
   directory?: string;
   generatedDirectory?: string;
+  localRoots?: string[];
   now?: number;
   maxAgeMs?: number;
 };
@@ -72,7 +73,7 @@ export async function readImageAttachment(payload: ImagePayload, options: Attach
   if (payload?.source === 'local') {
     return readRasterImagePreview({
       path: payload.path,
-      allowedRoots: null,
+      allowedRoots: options.localRoots || [],
       errorPrefix: 'local_image',
     });
   }

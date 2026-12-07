@@ -107,7 +107,7 @@ results through summary RPCs. A displayed reference never bypasses canonical-pat
 
 
 
-- Linked image previews accept absolute paths readable by the connector account without workspace-root restrictions. They require regular non-symlink JPEG/PNG/WebP files no larger than 32 MiB, validate content and file snapshots, and resize to WebP previews no larger than 512 KiB. Managed generated-image and upload readers retain their own directory checks.
+- Linked image previews require canonical paths inside a configured or managed file root. They require regular non-symlink JPEG/PNG/WebP files no larger than 32 MiB, validate content and file snapshots, and resize to WebP previews no larger than 512 KiB. Managed generated-image and upload readers retain their own directory checks.
 - General uploads use encrypted 256 KiB chunks, a 100 MiB per-file limit and an upload ID bound to the
   authenticated browser device. A connector permits at most four incomplete uploads, two per device;
   inactive uploads expire after 30 minutes. Files use private temporary storage, generated paths and
@@ -118,9 +118,9 @@ results through summary RPCs. A displayed reference never bypasses canonical-pat
   browser identity and one unchanged file. The capability expires after 30 minutes without progress and
   is not stored by the relay. The Web client tries to keep the screen awake; while hidden or disconnected,
   it stops requesting new chunks and resumes after the same browser reconnects.
-- Local text previews require an explicit click, accept only allowlisted Markdown, source, config, or
-  plain-text names, and may read any absolute path available to the connector service account, independently of workspace roots and download settings. The connector resolves the
-  canonical file path, requires a regular UTF-8 file no larger than 2 MiB, rejects embedded NUL bytes and
+- Local text previews require an explicit click and accept only allowlisted Markdown, source, config, or
+  plain-text names. Text and video previews resolve the canonical path and require a configured or managed file root.
+  The text reader requires a regular UTF-8 file no larger than 2 MiB, rejects embedded NUL bytes and
   changing snapshots, and intentionally excludes sensitive extensions such as `.env`, `.pem`, and `.key`.
 - Source previews load the common syntax-highlighting runtime only when needed. Highlighted markup is
   sanitized to classed `span` elements before insertion; unavailable languages and inputs above 512 KiB
@@ -159,8 +159,9 @@ results through summary RPCs. A displayed reference never bypasses canonical-pat
   enrichment and are not persisted by the relay or allowed to block the app-server session list.
 
 Broad `-AllowedRoots`, `-AllowAnyFileDownload`, `-EnableNetworkAccess`, and `-AllowFullAccess` options increase connector
-authority and are disabled or narrow by default. `-AllowAnyFileDownload` expands only confirmed downloads;
-text and linked raster previews already accept readable absolute paths without workspace-root checks. Full access also allows Codex operations beyond read-only preview, subject to the connector service account’s OS permissions.
+authority and are disabled or narrow by default. `-AllowAnyFileDownload` expands only confirmed downloads.
+Previews use the configured workspace roots and the managed directories for generated images, visualizations, and general uploads.
+Full access allows Codex operations beyond read-only preview, subject to the connector service account’s OS permissions.
 
 ## Trust boundary and honest limits
 

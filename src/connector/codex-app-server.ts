@@ -7,8 +7,10 @@ import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { CompactionProgressReader } from './compaction-progress.js';
+import { AccountUsageReader } from './account-usage.js';
 import {
   readRolloutContextUsage,
+  readRolloutTokenTotals,
   readRolloutGeneratedImages,
   readRolloutQuestionReplies,
   readRolloutModelSettings,
@@ -138,6 +140,10 @@ export class CodexAppServer extends EventEmitter {
   private threadRelease: Promise<void>;
   private runtimeRelease: Promise<void> | null = null;
   private compactionProgress = new CompactionProgressReader();
+  private accountUsage = new AccountUsageReader(async (method, params) => {
+    await this.ensureStarted();
+    return this.rpcRaw(method, params);
+  });
   private manualCompactions = new Set<string>();
   private inflightRpcs = new Set<Promise<unknown>>();
   private releaseRuntimeAfterTurn: boolean;
@@ -238,6 +244,16 @@ export class CodexAppServer extends EventEmitter {
     });
     this.sessionListReads.set(cwd, reading);
     return reading;
+  }
+
+  readAccountUsage() { return this.accountUsage.read(); }
+
+  async readChatTokenUsage(threadId: string) {
+    if (!/^[a-zA-Z0-9_-]{1,256}$/.test(threadId)) return null;
+    await this.ensureStarted();
+    const result = await this.rpcRaw('thread/read', { threadId, includeTurns: false });
+    if (result?.thread?.id !== threadId || typeof result.thread.path !== 'string' || !result.thread.path) return null;
+    return readRolloutTokenTotals(result.thread.path);
   }
 
   private async readSessionList(cwd: string) {

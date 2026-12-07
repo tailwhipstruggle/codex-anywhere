@@ -69,6 +69,72 @@ function request(action, payload = {}) {
   return { action, payload, requestId: 'request-1', clientId: 'client-1' };
 }
 
+test('the latest rollout clears orphaned compaction activity once Desktop confirms interruption', async () => {
+  const threadId = 'chat';
+  const activityId = 'interrupted-turn';
+  const startedAt = Date.now() - 8 * 60 * 60_000;
+  const latest = { id: 'history-page', status: 'inProgress', items: [{ type: 'agentMessage', text: 'Existing history' }] };
+  const page = { threadId, source: 'rolloutTail', activityId, activityStartedAt: startedAt,
+    activityKind: 'starting', compactionStartedAt: startedAt, turns: [latest] };
+  let confirmed = true;
+  let checks = 0;
+  const deps = createDependencies({
+    codex: { listSessionTurns: async () => page },
+    desktop: { isInterruptedTurn: async (id, turnId) => {
+      assert.equal(id, threadId);
+      assert.equal(turnId, activityId);
+      checks++;
+      return confirmed;
+    } },
+  });
+  const handle = createRequestHandler(deps);
+  const read = (options = {}) => handle(request('session.turns.list', { threadId, mode: 'live', ...options }));
+  const result = await read();
+  assert.equal(result.data.turns[0].status, 'failed');
+  assert.deepEqual(result.data.turns[0].items, [...latest.items, {
+    type: 'timelineNotice', text: '', turnId: activityId, notice: { kind: 'turnStatus', status: 'aborted' },
+  }]);
+  assert.equal(result.data.activityStartedAt, null);
+  assert.equal(result.data.compactionStartedAt, null);
+  assert.equal((await read({ cursor: 'older-page' })).data, page);
+  deps.codex.activeTurns.set(threadId, { threadId, turnId: 'newer-turn' });
+  assert.equal((await read()).data, page);
+  assert.equal(checks, 1);
+  deps.codex.activeTurns.clear();
+  confirmed = false;
+  assert.equal((await read()).data, page);
+  assert.equal(checks, 2);
+});
+
+test('only the opted-in chat sends and stops through the shared App Server', async () => {
+  const calls: unknown[][] = [];
+  let sharedFailure = '';
+  const handle = createRequestHandler({ ...createDependencies({ desktop: {
+    sendMessage: async ({ threadId }) => { calls.push(['desktop', threadId]); return { threadId, delivery: 'desktop' }; },
+  } }), sharedControls: {
+    manages: id => id === 'selected',
+    read: async () => null,
+    respond: async (_id, approvalId) => ({ approvalId, resolved: true }),
+    compact: async () => null,
+    sendMessage: async (id, text, _image, turnId) => {
+      if (sharedFailure) throw new Error(sharedFailure);
+      calls.push(['shared', id, text, turnId]);
+      return { threadId: id, delivery: 'desktop' };
+    },
+    stop: async (id, turnId) => { calls.push(['stop', id, turnId]); return { stopped: true, turnId: String(turnId) }; },
+  } });
+  assert.equal((await handle(request('turn.start', { threadId: 'selected', text: 'hello' }))).ok, true);
+  assert.equal((await handle(request('turn.start', { threadId: 'other', text: 'hello' }))).ok, true);
+  assert.equal((await handle(request('turn.steer', { threadId: 'selected', text: 'follow-up', expectedTurnId: 'turn-1' }))).ok, true);
+  assert.equal((await handle(request('turn.stop', { threadId: 'selected', expectedTurnId: 'turn-1' }))).ok, true);
+  sharedFailure = 'shared_app_server_timeout';
+  assert.equal((await handle(request('turn.start', { threadId: 'selected', text: 'no retry' }))).error, sharedFailure);
+  sharedFailure = 'shared_app_server_existing_writer';
+  assert.equal((await handle(request('turn.start', { threadId: 'selected', text: 'original owner' }))).ok, true);
+  assert.deepEqual(calls, [ ['shared', 'selected', 'hello', undefined], ['desktop', 'other'],
+    ['shared', 'selected', 'follow-up', 'turn-1'], ['stop', 'selected', 'turn-1'], ['desktop', 'selected'] ]);
+});
+
 test('new sessions resolve a selected Desktop project from the live catalog', async () => {
   const project = { id: 'saved-project', name: 'Desktop project', cwd: process.cwd() };
   const readFrom: string[] = [];

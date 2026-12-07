@@ -8,6 +8,7 @@ import {
 import type { MessageContext } from '../shared/message-content.js';
 import { summarizeToolActivity } from '../shared/activity-detail.js';
 import type { ContextCompaction, ContextUsage } from '../shared/context-compaction.js';
+import type { ChatTokenUsage } from '../shared/usage.js';
 import type { TimelineNotice, ToolSummaryNotice } from '../shared/timeline-notice.js';
 import type { PermissionMode } from '../shared/permission-mode.js';
 import { publicError } from '../shared/protocol.js';
@@ -297,6 +298,32 @@ export async function readRolloutContextUsage(filePath: string): Promise<Context
   } finally {
     await handle.close();
   }
+}
+
+export async function readRolloutTokenTotals(filePath: string): Promise<ChatTokenUsage | null> {
+  const handle = await open(filePath, 'r');
+  try {
+    const end = (await handle.stat()).size;
+    const start = Math.max(0, end - 2 * 1024 * 1024);
+    const { rows } = await readCompleteRows(handle, start, end, start > 0);
+    for (let index = rows.length - 1; index >= 0; index--) {
+      const row = rows[index];
+      if (row.type !== 'event_msg' || row.payload?.type !== 'token_count') continue;
+      const info = row.payload.info;
+      const totals = info?.total_token_usage;
+      const total = nonNegativeInteger(totals?.total_tokens);
+      if (total === undefined) continue;
+      return {
+        total, input: nonNegativeInteger(totals.input_tokens),
+        cachedInput: nonNegativeInteger(totals.cached_input_tokens),
+        output: nonNegativeInteger(totals.output_tokens),
+        reasoningOutput: nonNegativeInteger(totals.reasoning_output_tokens),
+        context: nonNegativeInteger(info.last_token_usage?.total_tokens),
+        contextWindow: positiveInteger(info.model_context_window),
+      };
+    }
+    return null;
+  } finally { await handle.close(); }
 }
 
 export async function readRolloutTail(options: RolloutOptions) {

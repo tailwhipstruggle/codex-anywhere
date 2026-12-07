@@ -11,17 +11,18 @@ import {
   DownloadManager,
 } from '../src/connector/file-downloads.js';
 
-test('video previews authorize seeking without changing normal download capabilities', async () => {
+test('video previews authorize seeking only inside file roots', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bridge-video-test-'));
   const path = join(directory, 'clip.mp4');
   const wrongPath = join(directory, 'renamed.mp4');
-  const downloads = new DownloadManager({ auditPath: null });
+  const downloads = new DownloadManager({ auditPath: null, allowedRoots: [directory] });
+  const outside = new DownloadManager({ auditPath: null, allowAnyFileDownload: true });
   try {
     const bytes = Buffer.alloc(5000, 0x5a);
     Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex').copy(bytes);
     await writeFile(path, bytes);
     await writeFile(wrongPath, 'ordinary text with a video extension');
-    await assert.rejects(() => downloads.open({ path, confirmed: true }, 'a'), /download_path_not_allowed/);
+    await assert.rejects(() => outside.open({ path, confirmed: true }, 'a', 'video'), /video_preview_path_not_allowed/);
     await assert.rejects(() => downloads.open({ path: wrongPath, confirmed: true }, 'a', 'video'), /video_preview_type_invalid/);
     const video = await downloads.open({ path, confirmed: true }, 'a', 'video');
     assert.equal(video.mimeType, 'video/mp4');
@@ -36,6 +37,7 @@ test('video previews authorize seeking without changing normal download capabili
     await assert.rejects(() => downloads.readVideo({ ...video, offset: 0, length: 42 }, 'a'), /download_file_changed/);
   } finally {
     await downloads.closeAll();
+    await outside.closeAll();
     await rm(path, { force: true });
     await rm(wrongPath, { force: true });
     await rmdir(directory);
@@ -192,7 +194,7 @@ test('download defaults to configured roots and rejects sibling paths', async (t
   );
 });
 
-test('Markdown previews work outside configured roots while retaining type, size and UTF-8 checks', async (t) => {
+test('Markdown previews enforce configured roots and retain type, size and UTF-8 checks', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'bridge-markdown-preview-test-'));
   const allowedRoot = join(directory, 'allowed');
   const outsideRoot = join(directory, 'outside');
@@ -218,17 +220,15 @@ test('Markdown previews work outside configured roots while retaining type, size
   assert.deepEqual(await downloads.readMarkdown({ path: markdown }), {
     name: 'README.md', size: Buffer.byteLength('# 标题\n\n正文'), content: '# 标题\n\n正文',
   });
-  assert.deepEqual(await downloads.readMarkdown({ path: outside }), {
-    name: '交接总览.md', size: Buffer.byteLength('# 交接总览'), content: '# 交接总览',
-  });
-  assert.equal((await downloads.readText({ path: outside })).kind, 'markdown');
+  await assert.rejects(() => downloads.readMarkdown({ path: outside }), /markdown_preview_path_not_allowed/);
+  await assert.rejects(() => downloads.readText({ path: outside }), /text_preview_path_not_allowed/);
   await assert.rejects(() => downloads.open({ path: outside, confirmed: true }, 'client'), /download_path_not_allowed/);
   await assert.rejects(() => downloads.readMarkdown({ path: wrongType }), /markdown_preview_type_not_allowed/);
   await assert.rejects(() => downloads.readMarkdown({ path: invalidUtf8 }), /markdown_preview_encoding_invalid/);
   await assert.rejects(() => downloads.readMarkdown({ path: tooLarge }), /markdown_preview_too_large/);
 });
 
-test('text and code previews need no configured roots and retain content validation', async (t) => {
+test('text and code previews enforce configured roots and retain content validation', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'bridge-code-preview-test-'));
   const allowedRoot = join(directory, 'allowed');
   const outsideRoot = join(directory, 'outside');
@@ -253,7 +253,7 @@ test('text and code previews need no configured roots and retain content validat
     writeFile(bomFile, '\uFEFF# 中文'),
   ]);
   const downloads = new DownloadManager({
-    auditPath: null, allowedRoots: [], allowAnyFileDownload: false,
+    auditPath: null, allowedRoots: [allowedRoot], allowAnyFileDownload: true,
   });
   t.after(() => downloads.closeAll());
 
@@ -271,7 +271,8 @@ test('text and code previews need no configured roots and retain content validat
   assert.equal(bomDocument.content, '\uFEFF# 中文');
   assert.equal(Buffer.byteLength(bomDocument.content), bomDocument.size);
   await assert.rejects(() => downloads.readText({ path: sensitive }), /text_preview_type_not_allowed/);
-  assert.equal((await downloads.readText({ path: outside })).content, 'export const secret = true;');
+  await assert.rejects(() => downloads.readText({ path: outside }), /text_preview_path_not_allowed/);
+  await assert.rejects(() => new DownloadManager({ auditPath: null }).readText({ path: typescript }), /text_preview_path_not_allowed/);
   await assert.rejects(() => downloads.readText({ path: invalidUtf8 }), /text_preview_encoding_invalid/);
   await assert.rejects(() => downloads.readText({ path: 'relative.md' }), /download_path_must_be_absolute/);
   await assert.rejects(() => downloads.readText({ path: join(outsideRoot, 'missing.md') }), /text_preview_not_found/);

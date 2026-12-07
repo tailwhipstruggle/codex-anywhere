@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { WebSocket } from 'ws';
+import { AccountUsageReader } from './account-usage.js';
 
 type Frame = Record<string, any>;
-export type SharedAppServerConfig = { url: string; tokenFile: string };
+export type SharedAppServerConfig = { url: string; tokenFile: string; managedThreadId?: string };
 type Approval = {
   approvalId: string; threadId: string; turnId: string; kind: string; source: 'desktop';
   actionable: boolean; summary: string; request: Frame;
@@ -29,8 +30,33 @@ export class SharedAppServerControls {
   private compacting = new Set<string>();
   private observers = new Set<(frame: Frame) => void>();
   private idleSweep: NodeJS.Timeout | undefined;
+  private managedRefresh: NodeJS.Timeout | undefined;
+  private refreshingManaged = false;
+  private accountUsage = new AccountUsageReader(async (method, params) => {
+    await this.connect();
+    return this.call(method, params);
+  });
 
   constructor(private readonly config: SharedAppServerConfig) {}
+
+  manages(threadId: string) { return this.config.managedThreadId === threadId; }
+
+  readAccountUsage() { return this.accountUsage.read(); }
+
+  startManaging() {
+    const threadId = this.config.managedThreadId;
+    if (!threadId || this.managedRefresh) return;
+    const refresh = async () => {
+      if (this.refreshingManaged || this.subscriptions.has(threadId)) return;
+      this.refreshingManaged = true;
+      try { await this.watch(threadId); }
+      catch { /* Retry after the prior writer releases or the server reconnects. */ }
+      finally { this.refreshingManaged = false; }
+    };
+    this.managedRefresh = setInterval(() => { void refresh(); }, 8_000);
+    this.managedRefresh.unref();
+    void refresh();
+  }
 
   private connect() {
     if (this.connection) return this.connection;
@@ -105,7 +131,10 @@ export class SharedAppServerControls {
     const params = frame.params ?? {};
     if (!method && id != null) {
       const pending = this.pending.get(id);
-      if (frame.error) pending?.reject(new Error('shared_app_server_request_rejected'));
+      if (frame.error) {
+        const hasWriter = /already has an active writer/i.test(String(frame.error.message || ''));
+        pending?.reject(new Error(hasWriter ? 'shared_app_server_existing_writer' : 'shared_app_server_request_rejected'));
+      }
       else pending?.resolve(frame.result || {});
       return;
     }
@@ -131,15 +160,25 @@ export class SharedAppServerControls {
   }
 
   private async watch(threadId: string) {
+    if (this.config.managedThreadId && !this.manages(threadId)) return null;
     await this.connect();
-    const list = await this.call('thread/loaded/list');
-    if (!Array.isArray(list.data) || !list.data.includes(threadId)) return null;
     const existing = this.subscriptions.get(threadId);
     if (existing) {
       existing.touched = Date.now();
       await existing.ready;
       return (await this.call('thread/read', { threadId })).thread;
     }
+    const list = await this.call('thread/loaded/list');
+    if (!Array.isArray(list.data)) throw new Error('shared_app_server_request_rejected');
+    if (!list.data.includes(threadId)) {
+      if (!this.manages(threadId)) return null;
+      const { thread } = await this.call('thread/read', { threadId });
+      if (thread?.id !== threadId || thread.ephemeral || thread.canAcceptDirectInput === false) {
+        throw new Error('shared_app_server_thread_unavailable');
+      }
+    }
+    const joiningElsewhere = this.subscriptions.get(threadId);
+    if (joiningElsewhere) return (await joiningElsewhere.ready).thread;
     if (this.subscriptions.size >= watchedThreadLimit) throw new Error('shared_app_server_subscription_limit');
     const joining = this.call('thread/resume', { threadId, excludeTurns: true });
     this.subscriptions.set(threadId, { ready: joining, touched: Date.now() });
@@ -153,7 +192,7 @@ export class SharedAppServerControls {
   private async prune() {
     const expired = Date.now() - watchIdleMs;
     for (const [threadId, subscription] of this.subscriptions) {
-      if (subscription.touched >= expired || this.compacting.has(threadId)) continue;
+      if (this.manages(threadId) || subscription.touched >= expired || this.compacting.has(threadId)) continue;
       if ([...this.approvals.values()].some(approval => approval.threadId === threadId
         && this.handling.has(approval.approvalId))) continue;
       this.subscriptions.delete(threadId);
@@ -167,9 +206,46 @@ export class SharedAppServerControls {
     if (!thread || thread.id !== threadId) return null;
     const approvals = [...this.approvals.values()].filter(approval => approval.threadId === threadId)
       .map(({ request: _request, ...approval }) => approval);
+    const turnId = approvals[0]?.turnId ?? (this.manages(threadId) && thread.status?.type === 'active'
+      ? await this.activeTurnId(threadId) : null);
     return { threadId, approvals, status: String(thread.status?.type || 'unknown'),
       waitingOnApproval: approvals.length > 0 || thread.status?.activeFlags?.includes('waitingOnApproval') === true,
-      turnId: approvals[0]?.turnId ?? null, canStop: false };
+      turnId, canStop: this.manages(threadId) && Boolean(turnId) };
+  }
+
+  private async activeTurnId(threadId: string) {
+    const { data } = await this.call('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded' });
+    return typeof data?.[0]?.id === 'string' && data[0].status === 'inProgress' ? data[0].id : null;
+  }
+
+  async sendMessage(threadId: string, text: unknown, imagePath?: string, expectedTurnId?: unknown) {
+    if (!this.manages(threadId)) throw new Error('shared_app_server_thread_unavailable');
+    const thread = await this.watch(threadId);
+    if (thread?.id !== threadId || thread.canAcceptDirectInput === false) throw new Error('shared_app_server_thread_unavailable');
+    const input: Frame[] = [{ type: 'text', text: String(text || ''), text_elements: [] }];
+    if (imagePath) input.push({ type: 'localImage', path: imagePath });
+    if (thread.status?.type === 'active') {
+      const turnId = await this.activeTurnId(threadId);
+      if (!turnId || (expectedTurnId && turnId !== expectedTurnId)) throw new Error('turn_id_mismatch');
+      await this.call('turn/steer', { threadId, expectedTurnId: turnId, input });
+    } else if (thread.status?.type === 'idle' && !expectedTurnId) {
+      await this.call('turn/start', { threadId, input });
+    } else {
+      throw new Error('turn_not_active');
+    }
+    // Shared turns use the existing external-runtime history and approval polling.
+    return { threadId, delivery: 'desktop' as const };
+  }
+
+  async stop(threadId: string, expectedTurnId: unknown) {
+    if (!this.manages(threadId)) throw new Error('shared_app_server_thread_unavailable');
+    const thread = await this.watch(threadId);
+    if (thread?.id !== threadId || thread.status?.type !== 'active' || typeof expectedTurnId !== 'string') {
+      throw new Error('turn_not_active');
+    }
+    if (await this.activeTurnId(threadId) !== expectedTurnId) throw new Error('turn_id_mismatch');
+    await this.call('turn/interrupt', { threadId, turnId: expectedTurnId });
+    return { stopped: true, turnId: expectedTurnId };
   }
 
   async respond(threadId: string, approvalId: string, approved: boolean) {
@@ -235,5 +311,9 @@ export class SharedAppServerControls {
     }
   }
 
-  close() { this.socket?.terminate(); }
+  close() {
+    clearInterval(this.managedRefresh);
+    this.managedRefresh = undefined;
+    this.socket?.terminate();
+  }
 }

@@ -14,7 +14,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-test('linked images preview from project, generated and other readable directories without configured roots', async t => {
+test('linked images preview from the project and generated roots only', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'linked-image-preview-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const local = join(directory, 'project'), generated = join(directory, 'custom-codex-home', 'generated_images');
@@ -27,14 +27,14 @@ test('linked images preview from project, generated and other readable directori
   const request: BridgeRequest = (async (action, payload) => {
     assert.equal(action, 'attachment.read');
     sources.push(payload.source);
-    return readImageAttachment(payload, { generatedDirectory: generated });
+    return readImageAttachment(payload, { generatedDirectory: generated, localRoots: [local] });
   }) as BridgeRequest;
   assert.match(await readLinkedImagePreview(request, generatedPath), /^data:image\/webp;base64,/);
-  assert.deepEqual(sources.splice(0), ['local']);
+  assert.deepEqual(sources.splice(0), ['local', 'generated']);
   assert.match(await readLinkedImagePreview(request, localPath), /^data:image\/webp;base64,/);
   assert.deepEqual(sources.splice(0), ['local']);
-  assert.match(await readLinkedImagePreview(request, outsidePath), /^data:image\/webp;base64,/);
-  assert.deepEqual(sources.splice(0), ['local']);
+  await assert.rejects(readLinkedImagePreview(request, outsidePath), /generated_image_path_not_allowed/);
+  assert.deepEqual(sources.splice(0), ['local', 'generated']);
 });
 
 test('linked-image fallback neither retries network errors nor accepts unsupported preview types', async () => {

@@ -1,8 +1,9 @@
 import { DesktopControls } from './desktop-controls.js';
 import { DesktopUserInput } from './desktop-user-input.js';
 import { DesktopMessageModels, accepts } from './desktop-message-models.js';
-import { readdir } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { NativePipeClient, NativeRequestError, encodeNativeFrame } from './desktop-native-pipe.js';
 import { classifyDesktopError } from './desktop-user-input.js';
@@ -17,7 +18,7 @@ const STATUS_ENRICHMENT_TIMEOUT_MS = 1_000;
 const TASK_SCOPED_TOOLS = new Set(['send_message_to_thread', 'set_thread_title', 'read_thread', 'set_thread_archived']);
 
 type JsonObject = Record<string, any>;
-type DesktopClientOptions = { timeoutMs?: number; messageModelSettingsPath?: string };
+type DesktopClientOptions = { timeoutMs?: number; messageModelSettingsPath?: string; writerLocksPath?: string };
 type DesktopMessage = {
   threadId: unknown;
   text: unknown;
@@ -36,6 +37,8 @@ export class CodexDesktopClient {
   private discovery: Promise<NativePipeClient> | null = null;
   private generation = 0;
   private messageQueues = new Map<string, Promise<unknown>>();
+  private readonly writerLocksPath: string;
+  private lastInterruptedTurn: { threadId: string; turnId: string } | null = null;
   readonly userInput: DesktopUserInput;
   readonly controls: DesktopControls;
   readonly messageModels: DesktopMessageModels;
@@ -44,6 +47,7 @@ export class CodexDesktopClient {
     this.timeoutMs = Number.isFinite(options.timeoutMs)
       ? Math.max(1_000, Number(options.timeoutMs)) : DEFAULT_TIMEOUT_MS;
     this.client = null;
+    this.writerLocksPath = options.writerLocksPath || join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'thread-writer-locks');
     this.userInput = new DesktopUserInput((threadId, timeoutMs) => this.openThread({ threadId }, timeoutMs), this.timeoutMs);
     this.controls = new DesktopControls(this.userInput, {
       available: () => this.legacyInputAvailable(),
@@ -271,6 +275,34 @@ export class CodexDesktopClient {
     };
   }
 
+  async isInterruptedTurn(threadId: string, turnId: string) {
+    // An unloaded Desktop reader can report a rollout as interrupted while
+    // a separate Codex process still holds its writer. Check both signals.
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(threadId)) return false;
+    if (!await this.hasNoThreadWriter(threadId)) return false;
+    if (this.lastInterruptedTurn?.threadId === threadId && this.lastInterruptedTurn.turnId === turnId) return true;
+    const result = await this.callTool({
+      tool: 'read_thread',
+      arguments: { threadId, turnLimit: 1, itemLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 0 },
+      callerThreadId: threadId,
+      callId: `bridge-read-interrupted-${randomUUID()}`,
+    });
+    if (result?.success !== true) return false;
+    const payload = parseToolPayload(result);
+    const turn = payload?.turns?.[0];
+    if (payload?.thread?.id !== threadId || !['idle', 'notLoaded', 'systemError'].includes(payload.thread.status?.type)
+      || turn?.id !== turnId || turn.status !== 'interrupted' || !await this.hasNoThreadWriter(threadId)) return false;
+    this.lastInterruptedTurn = { threadId, turnId };
+    return true;
+  }
+
+  private async hasNoThreadWriter(threadId: string) {
+    // Older Codex versions may not have this lock registry.
+    if (!await stat(join(this.writerLocksPath, '.coordination.lock')).then(info => info.isFile(), () => false)) return false;
+    return stat(join(this.writerLocksPath, `${threadId}.lock`))
+      .then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+  }
+
   async callTool(
     { tool, arguments: toolArguments, callerThreadId, callId, metadataOnly = false }: ToolCall,
     options: { timeoutMs?: number } = {},
@@ -332,6 +364,17 @@ export class CodexDesktopClient {
     let names;
     try { names = await readdir('\\\\.\\pipe\\'); }
     catch { throw new Error('desktop_app_unavailable'); }
+    const exclusions = process.env.CODEX_DESKTOP_PIPE_EXCLUSIONS_FILE?.trim();
+    if (exclusions) {
+      try {
+        const excluded = JSON.parse(await readFile(exclusions, 'utf8'));
+        if (!Array.isArray(excluded) || excluded.some(name => typeof name !== 'string')) throw new Error('invalid exclusions');
+        const ignored = new Set(excluded);
+        names = names.filter(name => !ignored.has(name));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('desktop_app_unavailable');
+      }
+    }
     return discoverDesktopClient(names, name => probePipe(
       `\\\\.\\pipe\\${name}`, Math.min(timeoutMs, 5_000),
     ));
