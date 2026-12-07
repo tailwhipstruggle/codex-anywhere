@@ -5,14 +5,17 @@ RUN npm ci
 COPY tsconfig.json tsconfig.node.json vite.config.ts ./
 COPY web ./web
 COPY src ./src
+COPY vendor/codex-control-core ./vendor/codex-control-core
 RUN npm run build
 
 FROM node:24-alpine
 WORKDIR /app
 COPY --chmod=644 package.json package-lock.json ./
+COPY LICENSE ./
 RUN npm ci --omit=dev
 COPY --from=web-build /app/build ./build
 COPY --from=web-build /app/dist ./dist
+COPY --from=web-build /app/vendor/codex-control-core ./vendor/codex-control-core
 RUN mkdir -p /data && chown node:node /data
 ENV HOST=0.0.0.0
 ENV PORT=3300

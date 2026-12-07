@@ -1,9 +1,11 @@
 import { NativeFrameReader } from './native-frame-reader.js';
+import { encodeFrame, MAX_FRAME_BYTES as CORE_MAX_FRAME_BYTES } from '../../vendor/codex-control-core/src/pipe-client.mjs';
 import net from 'node:net';
 
 type JsonObject = Record<string, any>;
 // Matches the Desktop native app-tools host's payload limit (header excluded).
-export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+// The value (and the framing itself) comes from Codex Control Core.
+export const MAX_FRAME_BYTES = CORE_MAX_FRAME_BYTES;
 type PendingRequest = {
   resolve(value: any): void;
   reject(error: Error): void;
@@ -17,12 +19,11 @@ export class NativeRequestError extends Error {
 }
 
 export function encodeNativeFrame(message: JsonObject) {
+  // Size gate stays here so oversize requests fail with the connector's
+  // own error type; the framing itself is Codex Control Core's.
   const payload = Buffer.from(JSON.stringify(message), 'utf8');
   if (payload.length > MAX_FRAME_BYTES) throw new NativeRequestError('desktop_request_too_large', false);
-  const frame = Buffer.allocUnsafe(payload.length + 4);
-  frame.writeUInt32LE(payload.length, 0);
-  payload.copy(frame, 4);
-  return frame;
+  return encodeFrame(message);
 }
 
 export class NativePipeClient {
